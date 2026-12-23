@@ -1,6 +1,7 @@
 #include "explorer/view/data.h"
 
 #include <map>
+#include <set>
 #include <functional>
 #include <shlobj.h>
 #include <shobjidl.h>
@@ -13,6 +14,7 @@
 #include <unordered_map>
 
 #include "core/search.h"
+#include "explorer/view/settings.h"
 #include "explorer/view/sources.h"
 #include "protocol/client.h"
 
@@ -227,8 +229,9 @@ Data::Data(std::function<void()> changed, std::function<bool()> watched) : m_cha
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
         loadPlaces();
         DWORD drives = GetLogicalDrives();
+        bool asked = false;
         for (int turn = 0;; turn++) {
-            if (!turn || m_watched()) {
+            if (!turn || std::exchange(asked, false) || m_watched()) {
                 loadHome();
                 if (!turn) loadSoon();
                 if (!turn) recent(200, {}, [&](auto&) { std::lock_guard g(m_lock); return !m_stop; });  // For "See all".
@@ -240,6 +243,7 @@ Data::Data(std::function<void()> changed, std::function<bool()> watched) : m_cha
             if (m_stop) break;
             if (std::exchange(m_again, false)) {
                 g.unlock();
+                asked = true;
                 loadPlaces();
             }
         }
@@ -391,6 +395,19 @@ void Data::loadSoon() {
     m_changed();
 }
 
+// A phone doesn't say when a file came, only when it was last changed.
+static uint32_t born(const protocol::Hit& h) { return h.created ? h.created : h.modified; }
+
+// The letters of phones and other network drives, bit 0 being A:.
+static uint32_t networkDrives() {
+    uint32_t out = 0;
+    for (DWORD all = GetLogicalDrives(), i = 0; i < 26; i++) {
+        const wchar_t root[] = {wchar_t(L'A' + i), L':', L'\\', 0};
+        if ((all >> i & 1 && GetDriveTypeW(root) == DRIVE_REMOTE) || crawl::offline(root[0])) out |= 1u << i;
+    }
+    return out;
+}
+
 void Data::loadHome() {
     auto h = std::make_shared<Home>();
     std::wstring only;
@@ -402,10 +419,17 @@ void Data::loadHome() {
     protocol::Client client;
     Status s;
     s.known = true;
+    s.networkAt = GetTickCount64();
+    s.network = crawl::drives();
+    s.paused = crawl::paused();
+    // Looked for now and then, since that means going through all programs.
+    if (!m_toolAt || GetTickCount64() - m_toolAt > 4000) m_tool = crawl::tool(), m_toolAt = GetTickCount64();
+    s.tool = m_tool;
     std::vector<protocol::Drive> drives;
     if (client.status(drives)) {
         s.running = true;
         s.ready = !drives.empty();
+        s.off = std::any_of(drives.begin(), drives.end(), [](auto& d) { return d.state == protocol::State::Off; });
         s.percent = 100;
         for (auto& d : drives) {
             s.files += d.files;
@@ -414,13 +438,17 @@ void Data::loadHome() {
         }
         protocol::Question q;
         q.query = "new:7d" + limit;
+        q.phones = settings::get(settings::InNew) != 0;
+        if (q.phones) q.drives = GetLogicalDrives() | networkDrives();
         q.order = protocol::Order::NewestCreated;
         q.skipNoise = true;
         q.limit = 8;
         protocol::Answer a;
         if (client.search(q, a))
-            for (auto& hit : a.hits) h->fresh.push_back(rowOf(wide(hit.path), false, hit.size, hit.created));
-        h->counted = client.counts(h->counts);
+            for (auto& hit : a.hits) h->fresh.push_back(rowOf(wide(hit.path), false, hit.size, born(hit)));
+        uint32_t kinds = 0;
+        for (int i = 0; i < 6; i++) kinds |= (uint32_t)settings::get((settings::Id)(settings::InPhotos + i)) << (i + 1);
+        h->counted = !s.off && client.counts(h->counts, networkDrives(), kinds);
     }
     // Read again only when Windows has added a shortcut.
     PWSTR folder = nullptr;
@@ -489,6 +517,12 @@ void Data::gone(const std::vector<std::wstring>& paths) {
         }
     }
     m_changed();
+    // The index hears of it by itself only on this PC's drives.
+    std::set<std::wstring> folders;
+    const uint32_t network = networkDrives();
+    for (auto& p : paths)
+        if (p.size() > 3 && p[1] == L':' && (p[0] | 32) >= L'a' && (p[0] | 32) <= L'z' && network >> ((p[0] | 32) - L'a') & 1) folders.insert(p.substr(0, std::max<size_t>(p.rfind(L'\\'), 3)));
+    for (auto& f : folders) rememberFolder(f);
 }
 void Data::again() {
     std::lock_guard g(m_lock);
@@ -651,6 +685,9 @@ void Data::searching() {
                 q.drives = ask.drives;
                 q.order = ask.order;
                 q.skipNoise = true;
+                // What is on phones belongs with the rest, when it has been read.
+                q.phones = settings::showsPhones(ask.query);
+                if (q.phones && !q.drives) q.drives = GetLogicalDrives() | networkDrives();
                 q.limit = protocol::kMaxHits;
                 q.skip = (uint32_t)held.rows.size();
                 protocol::Answer a;
@@ -660,7 +697,7 @@ void Data::searching() {
                 held.partial = a.partial;
                 held.answered = true;
                 bool created = ask.order == protocol::Order::NewestCreated;
-                for (auto& hit : a.hits) held.rows.push_back(rowOf(wide(hit.path), hit.flags & protocol::Folder, hit.size, created ? hit.created : hit.modified));
+                for (auto& hit : a.hits) held.rows.push_back(rowOf(wide(hit.path), hit.flags & protocol::Folder, hit.size, created ? born(hit) : hit.modified));
                 publish(held);
                 shown = true;
                 if (a.hits.empty()) {
@@ -704,7 +741,7 @@ void Data::searching() {
         q.limit = 300;
         wchar_t root[] = {ask.under.empty() ? L'C' : ask.under[0], L':', L'\\', 0};
         const bool onPhone = !ask.under.empty() && GetDriveTypeW(root) == DRIVE_REMOTE;
-        q.phones = ask.phones || onPhone;
+        q.phones = onPhone;
         bool arrivals = ask.query.find(L"new:") != std::wstring::npos;
         if (arrivals) q.order = protocol::Order::NewestCreated;
         // A list by date or by kind alone is about a person's own files.
@@ -725,6 +762,16 @@ void Data::searching() {
             }
         }
         f.answered = answered;
+        if (answered && ask.phones && (q.drives = networkDrives())) {
+            protocol::Answer more;
+            q.phones = true;
+            q.limit = protocol::kMaxHits;
+            if (client.search(q, more))
+                for (auto& hit : more.hits) {
+                    remembered.push_back(rowOf(wide(hit.path), hit.flags & protocol::Folder, hit.size, hit.modified));
+                    remembered.back().remembered = true;
+                }
+        }
 
         // Whatever the index can't answer for is looked for the slow way.
         auto w = std::make_shared<Walk>();
@@ -750,13 +797,24 @@ void Data::searching() {
             w->parts.push_back({.root = ask.under});
             names.push_back(L"");
         }
+        const auto read = ask.phones ? crawl::drives() : std::vector<crawl::Drive>();
+        const auto now = (uint64_t)time(nullptr), fresh = (uint64_t)settings::EverySeconds[settings::get(settings::Every)] * 2;
         if (ask.phones && places)
             for (auto& p : *places)
                 if (p.network) {
-                    w->parts.push_back({.root = p.path});
+                    // One that is kept in the index needn't be asked again.
+                    const bool saved = answered && settings::get(settings::Keep) &&
+                                       std::any_of(read.begin(), read.end(), [&](auto& d) { return d.letter == p.path[0] && !d.never && d.done && now < d.done + fresh; });
+                    w->parts.push_back({.saved = saved, .root = p.path, .done = saved});
                     names.push_back(p.name);
                 }
+        for (auto& d : read)
+            if (d.offline && answered) {
+                w->parts.push_back({.saved = true, .root = {d.letter, L':', L'\\'}, .done = true});
+                names.push_back(d.name + L", offline");
+            }
         for (size_t i = 0; i < w->parts.size(); i++) {
+            if (w->parts[i].saved) continue;
             if (w->parts[i].native) native(w, i, ask.query, ask.under);
             else walk(w, i, q.query, onPhone || !names[i].empty());
         }
@@ -790,7 +848,7 @@ void Data::searching() {
                     size_t before = f.rows.size();
                     for (auto& r : extra) if (under(r, parts[i].root)) take(r);
                     // After a whole walk, what wasn't met is no longer there.
-                    if (!parts[i].done || parts[i].failed)
+                    if (!parts[i].done || parts[i].failed || parts[i].saved)
                         for (auto& r : remembered) if (under(r, parts[i].root)) take(r);
                     int n = (int)(f.rows.size() - before);
                     std::wstring note = parts[i].failed ? L"not reachable, showing what was remembered"

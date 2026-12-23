@@ -1,5 +1,6 @@
 #include <windows.h>
 
+#include <algorithm>
 #include <cstring>
 #include <vector>
 
@@ -66,6 +67,42 @@ static void remembering() {
         // The folder is gone from its parent, and so is what it held.
         CHECK(r.put({"X:\\DCIM", {{"holiday.jpg", 10, 6, 0}}}));
         CHECK(count(r, "holiday") == 1);
+        // Among the pictures of this PC: the newest or largest first, only from
+        // the drives asked for, and none of what apps keep for themselves.
+        CHECK(r.put({"X:\\DCIM", {{"old.jpg", 90, 10, 0}, {"new.jpg", 10, 30, 0}, {"mid.jpg", 50, 20, 0}, {"clip.mp4", 5, 40, 0}}}));
+        CHECK(r.put({"Y:\\Pictures", {{"other.png", 70, 25, 0}}}));
+        CHECK(r.put({"Y:\\app\\cache", {{"junk.png", 70, 99, 0}}}));
+        auto best = [&](core::Order order, uint32_t drives, uint32_t limit) {
+            std::vector<std::pair<uint64_t, protocol::Hit>> out;
+            const auto total = r.search(core::parse("type:image", 0), "", limit, out, drives, order, true);
+            std::sort(out.begin(), out.end(), [](auto& a, auto& b) { return a.first < b.first; });
+            std::string all = std::to_string(total);
+            for (auto& h : out) all += " " + h.second.path.substr(h.second.path.rfind('\\') + 1);
+            return all;
+        };
+        CHECK(best(core::Order::NewestModified, 0, 2) == "4 new.jpg other.png");
+        {   // New files: by when they changed, and no folders.
+            std::vector<std::pair<uint64_t, protocol::Hit>> out;
+            CHECK(r.put({"X:\\", {{"DCIM", 0, 9000, protocol::Folder}, {"Fresh", 0, 9000, protocol::Folder}, {"fresh.txt", 1, 9000, 0}, {"stale.txt", 1, 5, 0}}}));
+            core::Query q;
+            q.createdAfter = 8000;
+            CHECK(r.search(q, "", 9, out, 0, core::Order::NewestCreated, true) == 1 && out.size() == 1 && out[0].second.path == "X:\\fresh.txt");
+        }
+        CHECK(best(core::Order::Largest, 0, 2) == "4 old.jpg other.png");
+        CHECK(best(core::Order::NewestModified, 1u << 23, 9) == "3 new.jpg mid.jpg old.jpg");
+        uint32_t n[9] = {0, 100};
+        r.counts(1u << 23 | 1u << 24, n);
+        CHECK(n[1] == 104 && n[2] == 1);
+        // Deleted: nothing in memory, nothing on disk, nothing taken in.
+        r.save();
+        CHECK(GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES);
+        r.keep(false);
+        CHECK(GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES && best(core::Order::NewestModified, 0, 9) == "0");
+        CHECK(!r.put({"X:\\DCIM", {{"new.jpg", 10, 30, 0}}}));
+        r.save();
+        CHECK(GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES);
+        r.keep(true);
+        CHECK(r.put({"X:\\DCIM", {{"new.jpg", 10, 30, 0}}}) && best(core::Order::NewestModified, 0, 9) == "1 new.jpg");
     }
     DeleteFileW(path);
 }

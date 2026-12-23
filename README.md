@@ -10,6 +10,7 @@ that move like a browser's. By the maker of [Filet](https://github.com/uukjtisa/
 
 **Home**
 - Your drives, network locations, categories, new files and recently opened files on one page.
+- The files of your phones among your own, by name and in the categories, with [Filet Desktop Network Tool](https://uukjtisa.github.io/filet/pc/). Off until you turn it on.
 - **Edit Home**: drag sections and cards into any order, hide them, change their size, pin your own folders.
 - A drive that doesn't answer says so, and doesn't freeze the others.
 

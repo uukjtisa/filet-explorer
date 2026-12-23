@@ -13,10 +13,8 @@
 #include "protocol/client.h"
 
 namespace view {
-namespace {
 
-// Lists one folder. False when it couldn't be read, which is not "empty".
-bool list(const std::wstring& folder, std::vector<WIN32_FIND_DATAW>& out) {
+bool listFolder(const std::wstring& folder, std::vector<WIN32_FIND_DATAW>& out) {
     out.clear();
     std::wstring path = folder;
     if (path.back() != L'\\') path += L'\\';
@@ -32,16 +30,14 @@ bool list(const std::wstring& folder, std::vector<WIN32_FIND_DATAW>& out) {
     return end == ERROR_NO_MORE_FILES;
 }
 
-void send(protocol::Client& client, const std::wstring& folder, const std::vector<WIN32_FIND_DATAW>& files) {
+bool sendFolder(protocol::Client& client, const std::wstring& folder, const std::vector<WIN32_FIND_DATAW>& files) {
     protocol::Listing l;
     l.folder = narrow(folder);
     for (auto& f : files)
         l.entries.push_back({narrow(f.cFileName), (uint64_t(f.nFileSizeHigh) << 32) | f.nFileSizeLow, unixTime(f.ftLastWriteTime),
                              uint8_t(f.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY ? protocol::Folder : 0)});
-    client.remember(l);
+    return client.remember(l);
 }
-
-}  // namespace
 
 void walk(std::shared_ptr<Walk> w, size_t part, std::string text, bool remember) {
     std::thread([=] {
@@ -54,6 +50,7 @@ void walk(std::shared_ptr<Walk> w, size_t part, std::string text, bool remember)
             std::lock_guard g(w->lock);
             root = w->parts[part].root;
         }
+        const bool kept = remember && crawl::ours(root[0]);
         std::deque<std::wstring> next{root};
         std::vector<WIN32_FIND_DATAW> files;
         int refused = 0;
@@ -61,7 +58,7 @@ void walk(std::shared_ptr<Walk> w, size_t part, std::string text, bool remember)
         while (!next.empty() && !w->cancel) {
             auto folder = std::move(next.front());
             next.pop_front();
-            bool ok = list(folder, files);
+            bool ok = listFolder(folder, files);
             DWORD why = ok ? 0 : GetLastError();
             if (w->cancel) return;
             if (!ok) {
@@ -75,7 +72,7 @@ void walk(std::shared_ptr<Walk> w, size_t part, std::string text, bool remember)
                 continue;
             }
             refused = 0;
-            if (remember) send(client, folder, files);
+            if (kept) sendFolder(client, folder, files);
             std::vector<Row> found;
             std::wstring base = folder.back() == L'\\' ? folder : folder + L'\\';
             for (auto& f : files) {
@@ -145,9 +142,9 @@ void native(std::shared_ptr<Walk> w, size_t part, std::wstring query, std::wstri
 void rememberFolder(std::wstring folder) {
     std::thread([folder = std::move(folder)] {
         std::vector<WIN32_FIND_DATAW> files;
-        if (!list(folder, files)) return;
+        if (!crawl::ours(folder[0]) || !listFolder(folder, files)) return;
         protocol::Client client;
-        send(client, folder, files);
+        sendFolder(client, folder, files);
     }).detach();
 }
 

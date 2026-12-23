@@ -7,13 +7,18 @@
 
 namespace service {
 namespace {
-constexpr size_t Most = 300000;
+constexpr size_t Most = 1000000;
 constexpr uint32_t Magic = 0x31524546;  // "FER1"
 
 std::string keyOf(std::string_view folder) {
     std::string k = core::fold(folder);
     if (k.empty() || k.back() != '\\') k += '\\';
     return k;
+}
+// What apps keep for themselves, which isn't about a person's own files.
+bool noisy(const std::string& key) {
+    return key.find("\\.", 2) != std::string::npos || key.find("\\android\\data\\") != std::string::npos || key.find("\\android\\obb\\") != std::string::npos ||
+           key.find("cache\\") != std::string::npos || key.find("\\$recycle.bin\\") != std::string::npos;
 }
 }  // namespace
 
@@ -26,6 +31,7 @@ bool Remembered::put(protocol::Listing l) {
     if (!letter || f.find("\\..") != std::string::npos || l.entries.size() > Most / 2) return false;
     std::string key = keyOf(f);
     std::lock_guard g(m_lock);
+    if (m_off) return false;
     // Folders that left this one take what was known below them along.
     std::vector<std::string> kept;
     for (auto& e : l.entries)
@@ -44,9 +50,10 @@ bool Remembered::put(protocol::Listing l) {
     m_entries += l.entries.size();
     m_entries -= slot.listing.entries.size();
     slot = {std::move(l), ++m_clock};
-    m_dirty = true;
+    m_dirty = m_uncounted = true;
     trim();
-    if (GetTickCount64() - m_saved > 60000) save();
+    // The more there is, the longer it takes to write, so the less often.
+    if (GetTickCount64() - m_saved > 60000 + m_entries / 2) save();
     return true;
 }
 
@@ -59,28 +66,68 @@ void Remembered::trim() {
 }
 
 uint32_t Remembered::search(const core::Query& q, std::string_view under, uint32_t limit,
-                            std::vector<std::pair<uint64_t, protocol::Hit>>& out) const {
+                            std::vector<std::pair<uint64_t, protocol::Hit>>& out, uint32_t drives, core::Order order, bool skipNoise) const {
     std::string below = under.empty() ? "" : keyOf(under);
-    uint32_t total = 0;
+    struct Found {
+        uint64_t score;
+        const protocol::Listing* in;
+        const protocol::Entry* file;
+        core::Rank rank;
+    };
+    std::vector<Found> all;
     std::lock_guard g(m_lock);
     for (auto it = below.empty() ? m_folders.begin() : m_folders.lower_bound(below); it != m_folders.end(); ++it) {
         if (!below.empty() && !it->first.starts_with(below)) break;
-        auto& l = it->second.listing;
-        for (auto& e : l.entries) {
+        if (drives && !(drives >> (it->first[0] - 'a') & 1)) continue;
+        if (skipNoise && noisy(it->first)) continue;
+        for (auto& e : it->second.listing.entries) {
             bool dir = e.flags & protocol::Folder;
-            auto r = core::test(q, {e.name, dir, e.size, e.modified, 0});
-            if (r == core::Rank::None || e.name[0] == '.') continue;
-            if (++total > limit) continue;
-            protocol::Hit h;
-            h.path = l.folder + (l.folder.back() == '\\' ? "" : "\\") + e.name;
-            h.size = e.size;
-            h.modified = e.modified;
-            h.flags = (uint8_t)(e.flags | protocol::Remembered);
-            h.rank = (uint8_t)r;
-            out.emplace_back((uint32_t)r << 24 | 1u << 23, std::move(h));
+            // When a file came isn't known there, so it is as old as what's in it.
+            auto r = core::test(q, {e.name, dir, e.size, e.modified, e.modified});
+            if (r == core::Rank::None || e.name[0] == '.' || (dir && order == core::Order::NewestCreated)) continue;
+            uint64_t score = (uint64_t)r << 24 | 1u << 23;
+            if (order == core::Order::Largest) score = ~e.size;
+            else if (order != core::Order::Relevance && order != core::Order::Name) score = (uint32_t)~e.modified;
+            all.push_back({score, &it->second.listing, &e, r});
         }
     }
+    // The best ones, as the drives of this PC give theirs.
+    if (all.size() > limit) {
+        std::nth_element(all.begin(), all.begin() + limit, all.end(), [&](auto& a, auto& b) {
+            return order == core::Order::Name ? core::nameBefore(a.file->name, b.file->name) : a.score < b.score;
+        });
+    }
+    const auto total = (uint32_t)all.size();
+    if (all.size() > limit) all.resize(limit);
+    for (auto& f : all) {
+        protocol::Hit h;
+        h.path = f.in->folder + (f.in->folder.back() == '\\' ? "" : "\\") + f.file->name;
+        h.size = f.file->size;
+        h.modified = f.file->modified;
+        h.flags = (uint8_t)(f.file->flags | protocol::Remembered);
+        h.rank = (uint8_t)f.rank;
+        out.emplace_back(f.score, std::move(h));
+    }
     return total;
+}
+
+void Remembered::counts(uint32_t drives, uint32_t (&add)[9]) const {
+    std::lock_guard g(m_lock);
+    // Not again for every folder while a drive is being read.
+    if (m_uncounted && (!m_countedAt || GetTickCount64() - m_countedAt > 5000)) {
+        m_kinds.clear();
+        for (auto& [key, folder] : m_folders) {
+            if (noisy(key)) continue;
+            auto& k = m_kinds[key[0]];
+            for (auto& e : folder.listing.entries)
+                if (e.name[0] != '.') k.of[(int)core::kindOf(e.name, e.flags & protocol::Folder)]++;
+        }
+        m_countedAt = GetTickCount64();
+        m_uncounted = false;
+    }
+    for (auto& [letter, k] : m_kinds)
+        if (drives >> (letter - 'a') & 1)
+            for (int i = 1; i < 8; i++) add[i] += k.of[i];
 }
 
 void Remembered::save() {  // With the lock held, or from the destructor.
@@ -99,6 +146,19 @@ void Remembered::save() {  // With the lock held, or from the destructor.
     ok = !fclose(f) && ok;
     if (ok && MoveFileExW(temp.c_str(), m_file.c_str(), MOVEFILE_REPLACE_EXISTING)) m_dirty = false;
     else DeleteFileW(temp.c_str());
+}
+
+void Remembered::keep(bool on) {
+    std::lock_guard g(m_lock);
+    m_off = !on;
+    if (on) return;
+    m_folders.clear();
+    m_kinds.clear();
+    m_entries = 0;
+    m_dirty = false;
+    m_uncounted = true;
+    m_countedAt = 0;
+    DeleteFileW(m_file.c_str());
 }
 
 void Remembered::load() {

@@ -38,7 +38,6 @@ bool move(HANDLE pipe, HANDLE stop, void* data, DWORD n, bool writing, DWORD tim
 
 // Changes one of the mod's settings, which Windhawk then tells the mod about.
 bool change(const std::string& name, int value) {
-    if (value != 0 && value != 1) return false;
     const std::wstring mods = std::wstring(settings::Mods) + L"\\";
     auto put = [](const std::wstring& key, const wchar_t* value, DWORD v) { return !RegSetKeyValueW(HKEY_LOCAL_MACHINE, key.c_str(), value, REG_DWORD, &v, sizeof v); };
     auto there = [&](const std::wstring& mod) {
@@ -46,6 +45,7 @@ bool change(const std::string& name, int value) {
     };
     for (auto& s : settings::All) {
         if (name != s.name) continue;
+        if (value < 0 || value >= s.choices()) return false;
         if (&s == &settings::All[settings::Tabs]) {
             // At most one of them at a time.
             bool done = false;
@@ -89,6 +89,11 @@ void answer(Index& index, const std::vector<char>& in, protocol::Writer& w) {
         const int value = r.get<int32_t>();
         return w.put(r.done() && change(name, value) ? Reply::Ok : Reply::BadQuestion);
     }
+    if (r.ok() && op == Op::Keep) {
+        const auto on = r.get<uint8_t>();
+        if (!r.done() || on > 1) return w.put(Reply::BadQuestion);
+        return w.put(index.keep(on) ? Reply::Ok : Reply::BadQuestion);
+    }
     if (r.ok() && op == Op::Search) {
         Question q;
         if (read(r, q)) {
@@ -102,9 +107,18 @@ void answer(Index& index, const std::vector<char>& in, protocol::Writer& w) {
         if (read(r, l) && index.remembered().put(std::move(l))) return w.put(Reply::Ok);
         return w.put(Reply::BadQuestion);
     }
-    if (r.ok() && op == Op::Counts && r.done()) {
+    if (r.ok() && op == Op::Counts) {
+        const uint32_t network = r.done() ? 0 : r.get<uint32_t>();  // Drives whose remembered files count too.
+        const uint32_t kinds = r.done() ? ~0u : r.get<uint32_t>();                 // And of which kinds, bit 1 being photos.
+        if (!r.done()) return w.put(Reply::BadQuestion);
         uint32_t n[9];
         index.counts(n);
+        if (network) {
+            uint32_t more[9] = {};
+            index.remembered().counts(network, more);
+            for (int i = 0; i < 9; i++)
+                if (kinds >> i & 1) n[i] += more[i];
+        }
         w.put(Reply::Ok);
         for (auto v : n) w.put(v);
         return;

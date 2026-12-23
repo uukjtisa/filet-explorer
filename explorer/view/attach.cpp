@@ -23,6 +23,7 @@
 #include <thread>
 #include <vector>
 
+#include "explorer/view/crawl.h"
 #include "explorer/view/settings.h"
 #include "explorer/view/sources.h"
 #include "explorer/view/view.h"
@@ -280,6 +281,7 @@ void tidyPlaces() {
 // Whether a network place answers. Any other trouble (a password, no rights) is
 // left to Explorer, which knows how to ask.
 bool answers(const std::wstring& path) {
+    if (path.size() > 1 && path[1] == L':' && crawl::offline(path[0])) return false;
     if (!settings::get(settings::Net)) return true;
     const bool drive = path.size() >= 2 && path[1] == L':';
     if (!(path.rfind(L"\\\\", 0) == 0 || (drive && GetDriveTypeW(path.substr(0, 2).append(L"\\").c_str()) == DRIVE_REMOTE))) return true;
@@ -341,6 +343,7 @@ void launch(void* context, const wchar_t* path) {
         // Never opened on the index's word alone.
         if (GetFileAttributesW(file.c_str()) == INVALID_FILE_ATTRIBUTES) {
             DWORD e = GetLastError();
+            if (crawl::offline(file[0])) return post(def, msgSay(), crawl::tool().running ? L"That phone is offline, so only its name is known here." : L"That phone is offline. Open Filet Desktop Network Tool to reach it.");
             return post(def, msgSay(), e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND ? L"That file isn't there any more." : L"That file's drive can't be reached right now.");
         }
         CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
@@ -893,7 +896,7 @@ void ownMenu(HWND def, const std::vector<std::wstring>& paths, POINT at) {
 }
 void menuOf(HWND def, const wchar_t* where, FexItem item, POINT at) {
     std::wstring path = where;
-    enum { Open = 1, Location, With, Window, Copy, CopyPath, Properties, More, Cut, Delete };
+    enum { Open = 1, Location, With, Window, Copy, CopyPath, Properties, More, Cut, Delete, ReadNow, StopReading, NeverRead };
     const bool real = isReal(path);
     Page* in = pageOf(def);
     const bool changes = item != FexDrive && !(in && isPicker(in->tab));
@@ -904,6 +907,17 @@ void menuOf(HWND def, const wchar_t* where, FexItem item, POINT at) {
     if (item != FexDrive) add(Location, item == FexFolder ? L"Open folder &location" : L"Open file &location");
     if (item == FexFile) add(With, L"Open &with\u2026");
     else if (real) add(Window, L"Open in new &window");
+    crawl::Drive network;
+    if (item == FexDrive && path.size() == 3 && crawl::tool().there)
+        for (auto& d : crawl::drives())
+            if (d.letter == path[0]) network = d;
+    if (network.letter) {
+        const bool reading = network.state == crawl::Reading || network.want;
+        gap();
+        if (reading) add(StopReading, L"&Stop indexing");
+        else add(ReadNow, network.part ? L"&Go on indexing" : L"&Index now");
+        AppendMenuW(h, MF_STRING | (network.never ? MF_CHECKED : 0), NeverRead, L"&Never index this drive");
+    }
     if (real) {
         gap();
         if (changes) add(Cut, L"Cu&t");
@@ -938,6 +952,9 @@ void menuOf(HWND def, const wchar_t* where, FexItem item, POINT at) {
         case Cut: copy(def, {path}, false, true); break;
         case Delete: remove(def, {path}, GetKeyState(VK_SHIFT) < 0); break;
         case CopyPath: copy(def, {path}, true); break;
+        case ReadNow: crawl::readNow(network.letter); break;
+        case StopReading: crawl::stop(network.letter); break;
+        case NeverRead: crawl::never(network.letter, !network.never); break;
         case Properties: SHObjectProperties(GetAncestor(def, GA_ROOT), SHOP_FILEPATH, path.c_str(), nullptr); break;
         case More: fullMenu(def, path.c_str(), at); break;
     }
@@ -1828,6 +1845,7 @@ FEX_API void FexAttach() {
     if (inExplorer()) {
         g_watch = std::thread(watch);
         std::thread(tidyPlaces).detach();
+        crawl::start([] { return g_on.load(); });
     }
     EnumWindows([](HWND h, LPARAM) -> BOOL {
         DWORD pid;

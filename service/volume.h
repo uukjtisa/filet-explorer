@@ -5,6 +5,7 @@
 #include <winioctl.h>
 
 #include <atomic>
+#include <functional>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -43,7 +44,7 @@ public:
     int progress() const { return m_progress; }
 
     // Fills the store from nothing. `resume` is where follow() goes on from.
-    bool scan(core::Store& store, Journal& resume);
+    bool scan(core::Store& store, Journal& resume, const std::function<bool()>& enough = {});  // Ends early once `enough`.
 
     // Brings the store up to date. `Lost` means the journal no longer reaches
     // back that far, so only a new scan is right: nothing may be deleted for

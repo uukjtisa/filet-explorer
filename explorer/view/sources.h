@@ -10,10 +10,15 @@
 
 #include "explorer/view/data.h"
 
+namespace protocol {
+class Client;
+}
+
 namespace view {
 
 struct Walk {
     struct Part {
+        bool saved = false;  // Read not long ago, so what is remembered will do.
         std::wstring root;  // "X:\\"
         uint32_t folders = 0;
         bool done = false, failed = false, native = false;
@@ -32,6 +37,10 @@ void walk(std::shared_ptr<Walk> w, size_t part, std::string query, bool remember
 void native(std::shared_ptr<Walk> w, size_t part, std::wstring query, std::wstring folder);
 // Remembers one folder that was just opened.
 void rememberFolder(std::wstring folder);
+
+// Lists one folder. False when it couldn't be read, which is not "empty".
+bool listFolder(const std::wstring& folder, std::vector<WIN32_FIND_DATAW>& out);
+bool sendFolder(protocol::Client& client, const std::wstring& folder, const std::vector<WIN32_FIND_DATAW>& files);
 
 Row rowOf(std::wstring path, bool dir, uint64_t size, uint32_t when);
 uint32_t unixTime(FILETIME f);

@@ -35,7 +35,9 @@ int read(Id id) {
         wchar_t t[32];
         DWORD n = sizeof t;
         if (RegGetValueW(HKEY_LOCAL_MACHINE, key.c_str(), name.c_str(), RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY, nullptr, t, &n)) return s.normal;
-        return wide(s.words[1]) == t;
+        for (int i = 0; i < s.choices(); i++)
+            if (wide(s.words[i]) == t) return i;
+        return s.normal;
     }
     return number(key, name.c_str(), v) ? v != 0 : s.normal;
 }
@@ -82,6 +84,14 @@ void watch(std::function<void()> changed, std::function<bool()> wanted) {
         RegCloseKey(key);
         CloseHandle(event);
     }).detach();
+}
+
+bool showsPhones(const std::wstring& query) {
+    if (query.rfind(L"new:", 0) == 0) return get(InNew) != 0;
+    constexpr const wchar_t* Kinds[] = {L"type:image", L"type:video", L"type:audio", L"type:document", L"type:archive", L"type:app"};
+    for (int i = 0; i < 6; i++)
+        if (query.rfind(Kinds[i], 0) == 0) return get((Id)(InPhotos + i)) != 0;
+    return false;
 }
 
 bool inWindhawk() {

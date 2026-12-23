@@ -43,6 +43,8 @@ uint32_t locate(const core::Store& s, std::string_view path) {
 
 Index::Index(std::wstring folder, std::wstring letters) : m_folder(std::move(folder)), m_remembered(m_folder + L"\\remembered.dat") {
     m_stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    m_off = GetFileAttributesW((m_folder + L"\\off").c_str()) != INVALID_FILE_ATTRIBUTES;
+    if (m_off) m_remembered.keep(false);
     DWORD all = GetLogicalDrives();
     for (wchar_t c = L'A'; c <= L'Z'; c++) {
         wchar_t root[] = {c, L':', L'\\', 0}, system[32] = {};
@@ -81,7 +83,7 @@ bool Index::build(Disk& d) {
     d.state = protocol::State::Building;
     core::Store fresh;
     ntfs::Journal at;
-    if (!d.volume.scan(fresh, at)) return false;
+    if (!d.volume.scan(fresh, at, [this] { return m_off || WaitForSingleObject(m_stop, 0) != WAIT_TIMEOUT; })) return false;
     // Searches keep using the old index until the new one is caught up.
     if (d.volume.follow(fresh, at) == ntfs::Follow::Failed) return false;
     std::unique_lock lock(d.lock);
@@ -90,11 +92,50 @@ bool Index::build(Disk& d) {
     return true;
 }
 
+bool Index::keep(bool on) {
+    const std::wstring mark = m_folder + L"\\off";
+    if (on) {
+        if (!DeleteFileW(mark.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND) return false;
+    } else {
+        HANDLE f = CreateFileW(mark.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+        if (f == INVALID_HANDLE_VALUE) return false;
+        CloseHandle(f);
+    }
+    m_off = !on;
+    m_remembered.keep(on);
+    return true;
+}
+
 void Index::run(Disk& d) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    do {
+        if (!m_off) {
+            follow(d);
+            continue;
+        }
+        if (d.state != protocol::State::Off) {
+            {
+                std::unique_lock lock(d.lock);
+                d.store = core::Store();
+            }
+            {
+                std::lock_guard once(d.countLock);
+                d.counts = {};
+                d.countedAt = 0;
+            }
+            d.at = {};
+            d.state = protocol::State::Off;
+        }
+        // Every time, in case it was in use a moment ago.
+        DeleteFileW(file(d).c_str());
+    } while (rest(300));
+}
+
+void Index::follow(Disk& d) {
+    if (d.state == protocol::State::Off) d.state = protocol::State::Building;
     while (!d.volume.open(d.letter)) {
         d.state = protocol::State::Unavailable;
-        if (!rest(10000)) return;
+        if (!rest(10000) || m_off) return;
     }
     {
         // Only at the start: after a stumble the index in memory is newer.
@@ -124,10 +165,12 @@ void Index::run(Disk& d) {
     do {
         if (d.state != protocol::State::Ready) {
             if (!build(d)) {
+                if (m_off) return;
                 d.state = protocol::State::Unavailable;
-                if (!rest(30000)) return;
+                if (!rest(30000) || m_off) return;
                 continue;
             }
+            if (m_off) return;
             d.state = protocol::State::Ready;
             save();
         }
@@ -160,8 +203,8 @@ void Index::run(Disk& d) {
             }
         }
         if (dirty && GetTickCount64() - saved > SaveEvery) save();
-    } while (rest(Poll));
-    if (dirty && d.state == protocol::State::Ready) save();
+    } while (rest(Poll) && !m_off);
+    if (dirty && !m_off && d.state == protocol::State::Ready) save();
 }
 
 std::vector<protocol::Drive> Index::status() const {
@@ -244,8 +287,8 @@ protocol::Answer Index::search(const protocol::Question& q, const std::atomic<bo
         });
     }
     for (auto& t : threads) t.join();
-    if (q.phones && query.words.size() + query.globs.size() + query.exts.size() + query.kinds.size())
-        out.total += m_remembered.search(query, q.under, o.limit, all);
+    if (q.phones && query.words.size() + query.globs.size() + query.exts.size() + query.kinds.size() + query.createdAfter.has_value())
+        out.total += m_remembered.search(query, q.under, o.limit, all, q.drives, o.order, o.skipNoise);
     auto nameOf = [](const protocol::Hit& h) { return std::string_view(h.path).substr(h.path.rfind('\\') + 1); };
     std::stable_sort(all.begin(), all.end(), [&](auto& a, auto& b) {
         return o.order == core::Order::Name ? core::nameBefore(nameOf(a.second), nameOf(b.second)) : a.first < b.first;

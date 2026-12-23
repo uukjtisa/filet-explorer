@@ -13,6 +13,7 @@
 #include <thread>
 #include <vector>
 
+#include "explorer/view/crawl.h"
 #include "protocol/protocol.h"
 
 namespace view {
@@ -46,6 +47,10 @@ struct Status {
     bool running = false, ready = false;
     int percent = 0;
     uint64_t files = 0;
+    std::vector<crawl::Drive> network;  // How far their reading is.
+    bool paused = false, off = false;  // Off: the person deleted the index.
+    crawl::Tool tool;
+    uint64_t networkAt = 0;  // The tick when that was looked at.
 };
 
 struct Found {
@@ -129,6 +134,8 @@ private:
     std::function<bool()> m_watched;
     std::vector<Row> m_opened;
     uint64_t m_openedAt = 0;
+    crawl::Tool m_tool;  // Only the home thread uses these two.
+    uint64_t m_toolAt = 0;
     Places m_places;
     std::shared_ptr<const Home> m_home;
     std::shared_ptr<const Found> m_found;

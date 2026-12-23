@@ -35,7 +35,8 @@ try {
 
     New-Item $program, $data -ItemType Directory -Force | Out-Null
     # File names from every account are in here.
-    icacls $data /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+    # The person it is for may look inside, but not change it.
+    icacls $data /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "*${UserSid}:(OI)(CI)RX" | Out-Null
     if (-not $same) { Copy-Item "$built\FiletExplorerIndex.exe" $program -Force }
     # A loaded page can't be replaced, so each install has a name of its own.
     $view = "$program\FiletExplorerView-$stamp.dll"

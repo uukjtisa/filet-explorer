@@ -17,12 +17,14 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <thread>
 #include <unordered_set>
 
 #include "explorer/view/data.h"
 #include "explorer/view/layout.h"
 #include "explorer/view/settings.h"
 #include "explorer/view/thumbs.h"
+#include "protocol/client.h"
 
 namespace view {
 namespace {
@@ -43,7 +45,7 @@ constexpr Palette Light{0xFFFFFF, 0xF7F7F7, 0xEDEDED, 0xDDDDDD, 0xE5E5E5, 0x1A1A
 constexpr UINT32 KindColor[9] = {0x5A5A5A, 0x0F7B8A, 0x8A3FFC, 0xC2399B, 0x2B6CB0, 0xA15C07, 0x3B7D3B, 0x4A5568, 0};
 constexpr wchar_t KindGlyph[9] = {0xE7C3, 0xE91B, 0xE714, 0xEC4F, 0xE8A5, 0xF012, 0xE71D, 0xE943, 0};
 
-enum class Do { None, Fold, Style, Slide, Home, Drive, Go, Launch, Reveal, Query, Reach, Original, Bin, Shut, Gear, Set, Group, Defaults, EditHome, ResetHome, GrabSection, GrabCard, Options, MoveUp, MoveDown, HideSection, ShowSection, HideCard, ShowCard, Size, Rows, Pin, AddPin };
+enum class Do { None, Fold, Style, Slide, Home, Drive, Go, Launch, Reveal, Query, Reach, Original, Bin, Shut, Gear, Set, Group, Defaults, EditHome, ResetHome, GrabSection, GrabCard, Options, MoveUp, MoveDown, HideSection, ShowSection, HideCard, ShowCard, Size, Rows, Pin, AddPin, Network };
 struct Spot {
     D2D1_RECT_F at;
     Do what;
@@ -269,6 +271,10 @@ public:
                 [[fallthrough]];
             case WM_LBUTTONDOWN:
                 SetFocus(m_hwnd);
+                if (point(l).y >= m_viewHeight && hit(point(l)) < 0) {  // The status line is only read.
+                    m_down = -1;
+                    return 0;
+                }
                 if (auto p = point(l); overBar(p)) {
                     // Beside the handle, the handle comes to the mouse.
                     auto b = bar();
@@ -730,8 +736,118 @@ private:
     }
     void put(settings::Id id, int value) {
         m_unkept = false;
+        // Switched on, it starts, whatever was paused before.
+        if (id == settings::Keep && value) crawl::pause(false);
         settings::set(id, value, [this, h = m_hwnd] { PostMessageW(h, WM_UNKEPT, 0, 0); });
         InvalidateRect(m_hwnd, nullptr, FALSE);
+    }
+    // A button in the settings.
+    void press(Rect r, const std::wstring& name, const wchar_t* arg, float foot, int kind = 0) {
+        const bool dark = m_p.bg < 0x808080, over = hot(r);
+        if (kind == 1) fill(r, over ? (dark ? 0x75D2FF : 0x1975C5) : m_p.accent, 5);
+        else if (kind == 2) fill(r, over ? 0xD94C3D : 0xC42B1C, 5);
+        else fill(r, over ? m_p.hover : m_p.token, 5), outline(r, m_p.line, 5);
+        text(name, r, {.size = 11.5f, .weight = kind ? 600 : 400, .color = kind == 1 ? (dark ? 0x00141Eu : 0xFFFFFFu) : kind == 2 ? 0xFFFFFFu : m_p.text2, .align = 1});
+        if (r.bottom < foot) spot(r, Do::Network, arg);
+    }
+    // What makes drives of phones, and where to get it.
+    float toolNote(float left, float y, float edge, float foot) {
+        if (m_tool.there && m_tool.running) {
+            color(0x6CCB5F);
+            m_target->FillEllipse({{left + 4, y + 6}, 3, 3}, m_brush.get());
+            text(L"Connected to Filet Desktop Network Tool" + (m_tool.version.empty() ? L"" : L" " + m_tool.version), {left + 13, y - 2, edge, y + 14}, {.size = 11, .color = m_p.text3});
+            return y + 20;
+        }
+        std::wstring says = m_tool.there ? L"Filet Desktop Network Tool is installed but closed. Open it and leave it running: your phones are drives here only while it is."
+                                         : L"This needs Filet Desktop Network Tool, which is free. It makes each phone with Filet on your network a drive here.\n1. Get it and install it.\n2. Open it, and open Filet on your phone.\n3. Come back here. It's found by itself.";
+        if (m_toolAt && GetTickCount64() - m_toolAt < 6000) says += m_tool.there ? L"\nLooked just now: still closed." : L"\nLooked just now: it isn't installed on this PC.";
+        Style way{.size = 11, .color = m_p.text2, .lines = 12, .draw = false};
+        const float tall = text(says, {left + 10, 0, edge - 10, 300}, way).height;
+        const Rect box{left, y + 2, edge, y + 2 + tall + 52};
+        fill(box, m_p.token, 6);
+        way.draw = true;
+        text(says, {left + 10, y + 10, edge - 10, y + 14 + tall}, way);
+        press({left + 10, y + 18 + tall, left + 110, y + 44 + tall}, m_tool.there ? L"Open it" : L"Get it", m_tool.there ? L"tool" : L"get", foot, 1);
+        press({left + 118, y + 18 + tall, left + 218, y + 44 + tall}, L"Look again", L"look", foot);
+        return box.bottom + 6;
+    }
+    // The lists that show what is on phones, each on or off.
+    float phonesIn(float left, float y, float edge, float foot) {
+        using namespace settings;
+        text(L"Show phone files in", {left, y + 4, edge, y + 21}, {.size = 12, .color = m_p.text});
+        y += 27;
+        int on = 0;
+        for (int i = InPhotos; i <= InApps; i++) on += get((Id)i);
+        float x = left;
+        auto one = [&](const wchar_t* name, bool lit, const std::wstring& arg) {
+            const float w = text(name, {0, 0, 200, 20}, {.size = 11.5f, .draw = false}).width + 20;
+            if (x + w > edge) x = left, y += 31;
+            const Rect r{x, y, x + w, y + 26};
+            fill(r, lit ? m_p.chip : hot(r) ? m_p.hover : m_p.token, 13);
+            outline(r, lit ? m_p.accent : m_p.line, 13);
+            text(name, r, {.size = 11.5f, .color = lit ? m_p.chipText : m_p.text2, .align = 1});
+            if (r.bottom < foot) spot(r, Do::Set, arg);
+            x += w + 5;
+        };
+        auto of = [](int id) { return std::wstring(1, (wchar_t)(L'a' + id)) + (wchar_t)(L'0' + !get((Id)id)); };
+        one(L"New files", get(InNew), of(InNew));
+        one(L"All categories", on == 6, std::wstring(L"*") + (on == 6 ? L'0' : L'1'));
+        x = left, y += 31;
+        constexpr const wchar_t* Names[] = {L"Photos", L"Videos", L"Audio", L"Documents", L"Archives", L"Apps"};
+        for (int i = 0; i < 6; i++) one(Names[i], get((Id)(InPhotos + i)), of(InPhotos + i));
+        return y + 33;
+    }
+    // The saved index itself.
+    void index(float left, float& y, float edge, float foot) {
+        const bool shut = m_sideShut.count(L"Index") != 0;
+        glyph(shut ? 0xE76C : 0xE70D, {left, y, left + 12, y + 34}, 9, m_p.text2);
+        text(L"Index", {left + 19, y, edge, y + 34}, {.size = 12.5f, .weight = 600, .color = m_p.text});
+        if (y + 34 < foot) spot({left, y, edge, y + 34}, Do::Group, L"Index");
+        y += 36;
+        if (!shut) {
+            uint64_t far_ = 0;
+            for (auto& d : m_network) far_ += d.files;
+            const std::wstring says = m_sure ? L"Delete the saved list of names? Your files aren't touched. Search gets slower and categories stay empty until you build it again."
+                                      : m_off ? L"Deleted. Nothing is read or kept until you build it again. Categories and quick search need it."
+                                              : grouped(m_data.status().files) + L" files on this PC" + (far_ ? L" and " + grouped(far_) + L" on Filet drives" : L"") + L". Only names, sizes and dates are kept, never what's in a file.";
+            Style way{.size = 11, .color = m_sure ? m_p.text : m_p.text3, .lines = 6, .draw = false};
+            const float tall = text(says, {left, 0, edge, 300}, way).height, half = (edge - left - 8) / 2;
+            way.draw = true;
+            text(says, {left, y, edge, y + tall + 4}, way);
+            y += tall + 9;
+            const Rect a{left, y, left + half, y + 27}, b{left + half + 8, y, edge, y + 27};
+            if (m_sure) press(a, L"Keep it", L"no", foot), press(b, L"Delete it", L"erase", foot, 2);
+            else press(a, L"Open index folder", L"folder", foot), press(b, m_off ? L"Build the index" : L"Delete index\u2026", m_off ? L"build" : L"delete", foot, m_off);
+            y += 34;
+        }
+        y += 6;
+        fill({left, y, edge, y + 1}, m_p.edge);
+        y += 5;
+    }
+    // What the chosen time means, and how long the drives really take.
+    float everyNote(float left, float y, float edge) {
+        static constexpr const wchar_t* Means[] = {
+            L"Freshest. New photos show up within the hour, but a slow phone may be read almost nonstop. Uses the most battery and Wi-Fi. Pick it for phones that are often charging.",
+            L"A good middle, about 4 reads a day. New photos can take up to 6 hours to show up. Pick it if you aren't sure.",
+            L"Gentle, about 2 reads a day. New photos can take half a day to show up. Pick it for a slow phone or a weak battery.",
+            L"Lightest, one read a day. New photos can take a day to show up. Pick it if you rarely look for new ones."};
+        const int every = settings::get(settings::Every);
+        const std::wstring says = std::wstring(Means[every]) + L"\nFolders you open update right away with any of these.";
+        Style fine_{.size = 11, .color = m_p.text2, .lines = 9, .draw = false};
+        const float tall = text(says, {left + 10, 0, edge - 10, 400}, fine_).height;
+        std::vector<std::pair<std::wstring, bool>> took;
+        for (auto& d : m_network)
+            if (d.done && !d.never) {
+                const bool slow = d.took * 2 > settings::EverySeconds[every];
+                took.push_back({std::wstring{d.letter, L':'} + L" took " + lasting(d.took) + (d.had ? L", " + folders(d.had) : L"") + (slow ? L" \u00B7 pick a longer time" : L""), slow});
+            }
+        const Rect box{left, y + 2, edge, y + 2 + tall + 16 + took.size() * 17};
+        fill(box, m_p.token, 6);
+        fine_.draw = true;
+        text(says, {left + 10, y + 10, edge - 10, y + 10 + tall + 4}, fine_);
+        float at = y + 12 + tall;
+        for (auto& [line, slow] : took) text(line, {left + 10, at, edge - 10, at + 16}, {.size = 11, .color = slow ? 0xFCA311 : m_p.text3}), at += 17;
+        return box.bottom + 6;
     }
     // The settings, beside the home page. Windhawk shows the same ones.
     void panel(float x, float right) {
@@ -745,11 +861,13 @@ private:
         const float left = x + 14, edge = right - 16;
         float y = 50 - m_sideScroll;
         using namespace settings;
-        struct Item { Id id; const wchar_t *name, *note; const wchar_t* words[2]; };
+        struct Item { Id id; const wchar_t *name, *note; const wchar_t* words[4]; };
         static constexpr Item home[] = {{Fill, L"Fill the empty space", L"Cards get wider so every row is full"}, {OpenHome, L"Explorer opens to Home"}, {Pc, L"Filet view in This PC"}};
         static constexpr Item pages[] = {{Categories, L"Categories", L"Photos, Videos and so on"}, {settings::Bin, L"Recycle Bin", L"Previews, search and quick look"}, {Search, L"Instant search", L"Results from every drive"}};
         static constexpr Item files[] = {{Click, L"One click on a file", nullptr, {L"Selects", L"Opens"}}, {Shift, L"Filet-style Shift", L"From the last file, also on the desktop"}, {Menu, L"Right-click menu", nullptr, {L"Windows", L"Simple"}}, {Video, L"Video previews with ffmpeg", L"Used only when it is on this PC"}};
-        static constexpr Item drives[] = {{Net, L"Check network drives first", L"A dead drive can't freeze the others"}};
+        static constexpr Item drives[] = {{Net, L"Check network drives first", L"A dead drive can't freeze the others"},
+                                          {Keep, L"Keep Filet drives indexed", L"Your phones, so they're searched at once"},
+                                          {Every, L"Read again every", nullptr, {L"1 h", L"6 h", L"12 h", L"1 day"}}};
         static constexpr Item tabs[] = {{Tabs, L"Browser-like tabs in Explorer"}};
         auto group = [&](const wchar_t* name, const Item* items, size_t n) {
             const bool shut = m_sideShut.count(name) != 0;
@@ -765,12 +883,14 @@ private:
             }
             for (size_t i = 0; i < n && !shut; i++) {
                 auto& it = items[i];
+                const bool locked = it.id == Keep && !m_tool.there;  // Nothing to read without it.
+                if (it.id == Every && (!get(Keep) || !m_tool.there)) continue;
                 const float tall = it.note ? 43.0f : 34.0f;
                 const int on = get(it.id);
                 const std::wstring key(1, (wchar_t)(L'a' + it.id));
                 float end = edge;
                 if (it.words[0]) {
-                    for (int k = 1; k >= 0; k--) {
+                    for (int k = All[it.id].choices() - 1; k >= 0; k--) {
                         const float w = text(it.words[k], {0, 0, 200, 20}, {.size = 11.5f, .draw = false}).width + 20;
                         Rect r{end - w, y + tall / 2 - 13, end, y + tall / 2 + 13};
                         fill(r, on == k ? m_p.chip : hot(r) ? m_p.hover : m_p.token, 4);
@@ -781,19 +901,39 @@ private:
                     }
                 } else {
                     Rect r{edge - 38, y + tall / 2 - 10, edge, y + tall / 2 + 10};
-                    const bool over = hot({left, y, edge, y + tall});
-                    if (on) fill(r, m_p.accent, 10);
-                    else outline(r, over ? m_p.text2 : m_p.text3, 10);
+                    const bool over = !locked && hot({left, y, edge, y + tall});
+                    if (on) fill(r, locked ? m_p.track : m_p.accent, 10);
+                    else outline(r, locked ? m_p.track : over ? m_p.text2 : m_p.text3, 10);
                     color(on ? (dark ? 0x00141E : 0xFFFFFF) : m_p.text2);
                     m_target->FillEllipse({{on ? r.right - 10 : r.left + 10, y + tall / 2}, over ? 7.0f : 6.0f, over ? 7.0f : 6.0f}, m_brush.get());
                     // The whole line is the switch.
-                    if (y + tall < foot + 14) spot({left, y, edge, std::min(y + tall, foot)}, Do::Set, key + (wchar_t)(L'0' + !on));
+                    if (!locked && y + tall < foot + 14) spot({left, y, edge, std::min(y + tall, foot)}, Do::Set, key + (wchar_t)(L'0' + !on));
                     end = r.left;
                 }
                 const float mid = y + tall / 2;
                 text(it.name, {left, it.note ? mid - 17 : mid - 9, end - 10, it.note ? mid : mid + 9}, {.size = 12, .color = m_p.text});
                 if (it.note) text(it.note, {left, mid, end - 10, mid + 16}, {.size = 11, .color = m_p.text3});
                 y += tall;
+                if (it.id == Every) y = everyNote(left, y, edge);
+                if (it.id == Keep) y = toolNote(left, y, edge, foot);
+            }
+            if (items == drives && !shut) {
+                if (m_tool.there) y = phonesIn(left, y, edge, foot);
+                y += 5;
+                const bool busy = reading();
+                Rect r{left, y, left + (edge - left - 8) / 2, y + 27};
+                auto one = [&](const wchar_t* name, const wchar_t* arg, bool main) {
+                    if (main) fill(r, hot(r) ? (dark ? 0x75D2FF : 0x1975C5) : m_p.accent, 5);
+                    else fill(r, hot(r) ? m_p.hover : m_p.token, 5), outline(r, m_p.line, 5);
+                    text(name, r, {.size = 11.5f, .weight = main ? 600 : 400, .color = main ? (dark ? 0x00141E : 0xFFFFFF) : m_p.text2, .align = 1});
+                    if (r.bottom < foot) spot(r, Do::Network, arg);
+                    r = {r.right + 8, y, edge, y + 27};
+                };
+                if (online() && m_tool.there && !m_off) {
+                    one(L"Index all now", L"all", !busy && !m_paused);
+                    if (busy || m_paused) one(busy ? L"Pause" : L"Resume", busy ? L"pause" : L"go", true);
+                    y += 34;
+                }
             }
             y += 6;
             fill({left, y, edge, y + 1}, m_p.edge);
@@ -803,6 +943,7 @@ private:
         group(L"Pages", pages, std::size(pages));
         group(L"Files", files, std::size(files));
         group(L"Drives", drives, std::size(drives));
+        index(left, y, edge, foot);
         group(L"Tabs", tabs, std::size(tabs));
         Rect reset{left, y + 8, left + 128, y + 35};
         fill(reset, hot(reset) ? m_p.hover : m_p.token, 5);
@@ -893,7 +1034,12 @@ private:
         if (m_hot >= 0 && m_hot < (int)m_spots.size() && m_spots[m_hot].what == Do::Drive)
             if (auto places = m_data.places())
                 for (auto& p : *places)
-                    if (p.path == m_spots[m_hot].arg) return L"   |   " + p.name;
+                    if (p.path == m_spots[m_hot].arg) {
+                        std::wstring said = L"   |   " + p.name;
+                        for (auto& d : m_network)
+                            if (p.network && d.letter == p.path[0]) said += d.never ? L", never indexed" : d.state == crawl::Reading ? L", indexing, " + folders(d.folders) + L" so far" : d.done ? L", indexed " + lowered(ago((uint32_t)d.done)) : d.part ? L", partly indexed" : L", not indexed yet";
+                        return said;
+                    }
         auto all = chosen();
         if (inBin() && m_hot >= 0 && m_hot < (int)m_spots.size() && m_spots[m_hot].file && all.size() < 2) {
             // Where the one under the mouse was, which a tile doesn't say.
@@ -955,12 +1101,57 @@ private:
         m_scroll = std::clamp(to, 0.0f, std::max(0.0f, m_height - m_shown));
         InvalidateRect(m_hwnd, nullptr, FALSE);
     }
+    // Phones and other network drives, as far as they are read into the index.
+    std::wstring nameOf(wchar_t letter) const {
+        if (auto places = m_data.places())
+            for (auto& p : *places)
+                if (p.path[0] == letter && p.path.size() == 3) return p.name;
+        for (auto& d : m_network)
+            if (d.letter == letter && !d.name.empty()) return d.name;
+        return std::wstring{letter, L':'};
+    }
+    static std::wstring folders(uint32_t n) { return grouped(n) + (n == 1 ? L" folder" : L" folders"); }
+    static std::wstring lasting(uint32_t seconds) {
+        const uint32_t m = (seconds + 59) / 60;
+        return seconds < 60 ? std::to_wstring(seconds) + L" s" : m < 60 ? std::to_wstring(m) + L" min" : std::to_wstring(m / 60) + L" h" + (m % 60 ? L" " + std::to_wstring(m % 60) + L" min" : L"");
+    }
+    bool wanted(const crawl::Drive& d) const { return !d.never && !d.offline && (d.want || (settings::get(settings::Keep) && !(d.held > d.done))); }
+    bool online() const { return std::any_of(m_network.begin(), m_network.end(), [](auto& d) { return !d.offline; }); }
+    bool reading() const { return !m_paused && std::any_of(m_network.begin(), m_network.end(), [](auto& d) { return d.state == crawl::Reading; }); }
+    std::wstring networkLine() const {
+        if (m_off) return L"";
+        int busy = 0, waits = 0, left = 0, fresh = 0;
+        const crawl::Drive *one = nullptr, *away = nullptr;
+        uint32_t read = 0;
+        uint64_t oldest = 0;
+        for (auto& d : m_network) {
+            if (d.state == crawl::Reading) busy++, one = &d, read += d.folders;
+            if (!wanted(d)) continue;
+            waits++;
+            left += d.want || d.part || !d.done;
+            fresh += !d.done;
+            if (d.state == crawl::Away) away = &d;
+            if (d.done && (!oldest || d.done < oldest)) oldest = d.done;
+        }
+        if (m_paused) return left || (waits && settings::get(settings::Keep)) ? L"Indexing paused" : L"";
+        if (busy) return (busy == 1 ? L"Indexing " + nameOf(one->letter) : L"Indexing " + std::to_wstring(busy) + L" drives") + L" \u00B7 " + folders(read);
+        if (away) return nameOf(away->letter) + L" isn't answering";
+        if (fresh) return std::to_wstring(fresh) + (fresh == 1 ? L" Filet drive" : L" Filet drives") + L" still to read";
+        return waits && oldest && settings::get(settings::Keep) ? L"Filet drives read " + lowered(ago((uint32_t)oldest)) : L"";
+    }
     void report() {
         auto st = m_data.status();
+        if (st.networkAt >= m_toolAt) m_tool = st.tool;
+        if (st.networkAt >= m_offAt && m_off != st.off) m_off = st.off, InvalidateRect(m_hwnd, nullptr, FALSE);
+        const std::wstring was = networkLine() + (m_paused ? L"p" : L"");
+        // Not one from before the last click on Pause.
+        if (st.networkAt >= m_networkAt) m_network = st.network, m_paused = st.paused;
+        if (was != networkLine() + (m_paused ? L"p" : L"")) InvalidateRect(m_hwnd, nullptr, FALSE);
         if (UINT32 dot = !st.running ? 0x888888 : st.ready ? 0x6CCB5F : 0xFCE100; dot != m_dot) m_dot = dot, InvalidateRect(m_hwnd, nullptr, FALSE);
         std::wstring line;
         if (m_query.empty()) {
             line = !st.known ? L"" : !st.running ? L"Index not running \u00B7 using Windows Search"
+                   : m_off     ? L"The index is deleted \u00B7 using Windows Search"
                    : st.ready  ? grouped(st.files) + L" files indexed \u00B7 up to date"
                                : L"Building the index \u00B7 " + std::to_wstring(st.percent) + L"% \u00B7 Windows Search is helping until it is done";
         } else if (auto f = m_data.found(); f && f->query == m_query) {
@@ -970,6 +1161,13 @@ private:
             else if (f->busy) line += L" \u00B7 still searching phones";
             else if (away) line += L" \u00B7 a phone is away, its results aren't checked";
             else if (f->checked && !inBin()) line += L" \u00B7 all checked";
+            if (m_own && !inBin() && settings::showsPhones(m_query)) {
+                std::wstring off;
+                int n = 0;
+                for (auto& d : m_network)
+                    if (d.offline && (!style().drive || style().drive == d.letter)) off = nameOf(d.letter), n++;
+                if (n) line += L" \u00B7 " + (n == 1 ? off + L" is offline, showing what was saved" : std::to_wstring(n) + L" phones are offline, showing what was saved");
+            }
         } else return;
         if (line == m_status) return;
         m_status = line;
@@ -1015,6 +1213,7 @@ private:
         m_keyed = false;
         if (typed) m_host.queryChanged(m_host.context, q.c_str());
         ask();
+        if (q.empty()) report();  // Not blank until the next news.
         InvalidateRect(m_hwnd, nullptr, FALSE);
         if (left) m_host.home(m_host.context);
     }
@@ -1061,7 +1260,55 @@ private:
             case Do::Group:
                 if (!m_sideShut.erase(s.arg)) m_sideShut.insert(s.arg);
                 break;
-            case Do::Set: put((settings::Id)(s.arg[0] - L'a'), s.arg[1] - L'0'); break;
+            case Do::Set:
+                if (s.arg[0] == L'*') {
+                    for (int i = settings::InPhotos; i <= settings::InApps; i++)
+                        if (settings::get((settings::Id)i) != s.arg[1] - L'0') put((settings::Id)i, s.arg[1] - L'0');
+                    break;
+                }
+                put((settings::Id)(s.arg[0] - L'a'), s.arg[1] - L'0'); break;
+            case Do::Network:
+                m_sure = s.arg == L"delete";
+                if (s.arg == L"get") {
+                    ShellExecuteW(m_hwnd, L"open", L"https://uukjtisa.github.io/filet/pc/", nullptr, nullptr, SW_SHOWNORMAL);
+                    break;
+                }
+                if (s.arg == L"look") {
+                    m_tool = crawl::tool();
+                    m_toolAt = GetTickCount64();
+                    if (m_tool.there && m_tool.running) m_data.refresh();
+                    break;
+                }
+                if (s.arg == L"tool") {
+                    ShellExecuteW(m_hwnd, L"open", m_tool.path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                    break;
+                }
+                if (s.arg == L"folder") {
+                    wchar_t f[MAX_PATH];
+                    DWORD n = sizeof f;
+                    if (!RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Filet-Explorer", L"DataFolder", RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY, nullptr, f, &n)) m_host.navigate(m_host.context, f);
+                    return;
+                }
+                if (s.arg == L"erase" || s.arg == L"build") {
+                    const bool on = s.arg == L"build";
+                    // Told at once; what the service says comes with the next look.
+                    std::thread([on, h = m_hwnd] {
+                        protocol::Client client(5000);
+                        const bool ok = client.keep(on);
+                        if (ok && !on) crawl::forget();
+                        if (!ok) PostMessageW(h, WM_UNKEPT, 0, 0);
+                    }).detach();
+                    m_off = !on;
+                    m_offAt = GetTickCount64() + 1500;
+                    break;
+                }
+                if (s.arg == L"delete" || s.arg == L"no") break;
+                if (s.arg == L"all") crawl::readNow(0);
+                else crawl::pause(s.arg == L"pause");
+                m_networkAt = GetTickCount64() + 1;
+                m_network = crawl::drives();
+                m_paused = crawl::paused();
+                break;
             case Do::Defaults:
                 for (int i = 0; i < settings::Count; i++)
                     if (settings::get((settings::Id)i) != settings::All[i].normal) put((settings::Id)i, settings::All[i].normal);
@@ -1215,12 +1462,13 @@ private:
     bool hot(Rect r) const {
         if (!m_look.empty() && !m_onLook) return false;  // Covered.
         if (m_mouse.x >= m_sideFrom && !m_onSide) return false;
+        if (!m_onFoot && (m_mouse.y < m_clipTop || m_mouse.y >= m_viewHeight)) return false;  // Under the bar above or the status line.
         return m_mouse.x >= r.left && m_mouse.x < r.right && m_mouse.y >= r.top && m_mouse.y < r.bottom;
     }
     void spot(Rect r, Do what, std::wstring arg, int row = -1, bool file = false) {
         if (m_inert) return;  // While Home is being arranged nothing on it opens.
-        r.top = std::max(r.top, m_clipTop);
-        if (r.bottom > r.top && r.top < m_viewHeight) m_spots.push_back({r, what, std::move(arg), row, file});
+        if (!m_onFoot) r.top = std::max(r.top, m_clipTop), r.bottom = std::min(r.bottom, m_viewHeight);
+        if (r.bottom > r.top) m_spots.push_back({r, what, std::move(arg), row, file});
     }
 
     void folderIcon(Rect r) {
@@ -1346,10 +1594,11 @@ private:
         text(note, {x + 18 + w + 8, y, right, y + 30}, {.size = 11, .color = m_p.text3});
         spot({x, y, right, y + 30}, Do::Fold, id);
         if (all) {
-            Rect r{right - 56, y + 4, right, y + 26};
+            const bool network = !wcscmp(id, L"net");
+            Rect r{right - (network ? 86 : 56), y + 4, right, y + 26};
             if (hot(r)) fill(r, m_p.hover, 4);
-            text(L"See all", r, {.size = 11.5f, .color = m_p.accent, .align = 1});
-            spot(r, Do::Query, all);
+            text(!network ? L"See all" : *all == L'g' ? L"Resume" : *all == L'p' ? L"Pause" : L"Index all now", r, {.size = 11.5f, .color = m_p.accent, .align = 1});
+            spot(r, network ? Do::Network : Do::Query, all);
         }
         y += 30;
         return !shut;
@@ -1735,7 +1984,7 @@ private:
             return out;
         };
         auto st = m_data.status();
-        const wchar_t* waiting = st.running ? L"Nothing new in the last 7 days" : L"Shown when the index is running";
+        const wchar_t* waiting = st.running ? (m_off ? L"These need the index, which is deleted" : L"Nothing new in the last 7 days") : L"Shown when the index is running";
         auto rows = [&](const std::wstring& id, float lx, float ly, float lr) {
             const bool fresh = id == L"new";
             const std::vector<Row>* all = !h ? nullptr : fresh ? &h->fresh : &h->opened;
@@ -1774,7 +2023,7 @@ private:
         auto plainSection = [&](const std::wstring& id, float sx, float sy, float sr, bool top) {
             const bool list = id == L"new" || id == L"rec";
             const float from = sy;
-            const bool open = title(sx, sy, sr, id.c_str(), nameOf(id), id == L"dev" ? std::to_wstring(nears) : id == L"net" ? std::to_wstring(fars) : L"", list && !top ? (id == L"new" ? L"new:7d" : L"opened:recently") : nullptr);
+            const bool open = title(sx, sy, sr, id.c_str(), nameOf(id), id == L"dev" ? std::to_wstring(nears) : id == L"net" ? std::to_wstring(fars) : L"", list && !top ? (id == L"new" ? L"new:7d" : L"opened:recently") : id == L"net" && !top && !ed && online() && m_tool.there && !m_off ? (m_paused && !networkLine().empty() ? L"go" : reading() ? L"pause" : L"all") : nullptr);
             if (top) sy += 9;
             if (open) sy = body(id, sx, sy, sr);
             m_sections.push_back({id, {sx, from, sr, sy}});
@@ -2228,7 +2477,12 @@ private:
         std::vector<std::vector<Part>> groups;
         if (!recent) {
             std::vector<Part> drives{{L"All", L"d*", !s.drive}};
-            for (wchar_t c : m_fixed) drives.push_back({std::wstring{c, L':'}, std::wstring(L"d") + c, s.drive == c});
+            std::wstring there = m_fixed;
+            if (!bin && settings::showsPhones(m_query))
+                for (auto& d : m_network) if (d.folders || d.done) there += d.letter;
+            // One that was chosen and is gone since would show nothing.
+            if (s.drive && there.find(s.drive) == std::wstring::npos && !m_network.empty()) s.drive = 0, drives[0].on = true, ask();
+            for (wchar_t c : there) drives.push_back({std::wstring{c, L':'}, std::wstring(L"d") + c, s.drive == c});
             groups.push_back(std::move(drives));
             groups.push_back({{bin ? L"Deleted" : L"Newest", L"s0", s.sort == 0}, {L"Name", L"s1", s.sort == 1}, {L"Largest", L"s2", s.sort == 2}});
         }
@@ -2443,7 +2697,39 @@ private:
         if (side) panel(m_sideFrom, all);
         color(m_dot);
         m_target->FillEllipse({{21.5f, m_viewHeight + 12.5f}, 3.5f, 3.5f}, m_brush.get());
-        text(m_status + selected(), {32, m_viewHeight, width - 12, whole}, {.size = 11.5f, .color = m_p.text2});
+        float end = width - 12;
+        if (m_off && !m_host.choose && width > 420) {
+            m_onFoot = true;
+            const bool over = std::exchange(m_onSide, true);
+            const float w = text(L"Build the index", {0, 0, 200, 20}, {.size = 11, .weight = 600, .draw = false}).width + 20;
+            Rect r{end - w, m_viewHeight + 3, end, whole - 2};
+            const bool night = m_p.bg < 0x808080;
+            fill(r, hot(r) ? (night ? 0x75D2FF : 0x1975C5) : m_p.accent, 4);
+            text(L"Build the index", r, {.size = 11, .weight = 600, .color = night ? 0x00141Eu : 0xFFFFFFu, .align = 1});
+            spot(r, Do::Network, L"build");
+            end = r.left - 14;
+            m_onSide = over;
+            m_onFoot = false;
+        } else if (const auto line = m_host.choose ? L"" : networkLine(); !line.empty() && width > 420) {
+            m_onFoot = true;
+            const bool over = std::exchange(m_onSide, true);
+            if (m_paused || reading()) {
+                const wchar_t* name = m_paused ? L"Resume" : L"Pause";
+                const float w = text(name, {0, 0, 200, 20}, {.size = 11, .draw = false}).width + 18;
+                Rect r{end - w, m_viewHeight + 3, end, whole - 2};
+                fill(r, hot(r) ? m_p.hover : m_p.token, 4);
+                outline(r, m_p.line, 4);
+                text(name, r, {.size = 11, .color = m_p.text, .align = 1});
+                spot(r, Do::Network, m_paused ? L"go" : L"pause");
+                end = r.left - 8;
+            }
+            const float room = std::min(text(line, {0, 0, 900, 20}, {.size = 11.5f, .draw = false}).width + 2, (end - 32) * .6f);
+            text(line, {end - room, m_viewHeight, end, whole}, {.size = 11.5f, .color = m_p.text2, .align = 2});
+            end -= room + 14;
+            m_onSide = over;
+            m_onFoot = false;
+        }
+        text(m_status + selected(), {32, m_viewHeight, end, whole}, {.size = 11.5f, .color = m_p.text2});
         if (!m_said.empty()) {
             float w = text(m_said, {0, 0, 600, 20}, {.draw = false}).width + 32, l = (width - w) / 2;
             Rect r{l, m_viewHeight - 54, l + w, m_viewHeight - 20};
@@ -2496,7 +2782,13 @@ private:
     bool m_mayDrag = false;
     std::vector<std::wstring> m_cut;
     static constexpr float SideWide = 318;
-    bool m_side = false, m_onSide = false, m_unkept = false;
+    bool m_side = false, m_onSide = false, m_onFoot = false, m_unkept = false;
+    std::vector<crawl::Drive> m_network;
+    uint64_t m_networkAt = 0, m_offAt = 0;
+    crawl::Tool m_tool;
+    uint64_t m_toolAt = 0;  // When the person last had it looked for.
+    bool m_off = false, m_sure = false;  // The index was deleted; about to be.
+    bool m_paused = false;
     float m_sideFrom = 1e6f, m_sideScroll = 0, m_sideTall = 0;
     std::set<std::wstring> m_sideShut;
     // Home as arranged, and while it is being arranged.

@@ -44,14 +44,21 @@ public:
         return ask(w);
     }
     // By kind, in the order of core::Kind.
-    bool counts(uint32_t (&out)[9]) {
+    bool counts(uint32_t (&out)[9], uint32_t network = 0, uint32_t kinds = ~0u) {
         Writer w = start(Op::Counts);
+        if (network) w.put(network), w.put(kinds);
         if (!ask(w)) return false;
         Reader r = answer();
         for (auto& n : out) n = r.get<uint32_t>();
         return r.done();
     }
 
+    // Whether there is to be an index. Without one, what was saved is deleted.
+    bool keep(bool on) {
+        auto w = start(Op::Keep);
+        w.put((uint8_t)on);
+        return ask(w);
+    }
     bool set(const char* name, int value) {
         auto w = start(Op::Set);
         w.text(name);

@@ -1,4 +1,5 @@
 #include "explorer/view/thumbs.h"
+#include "explorer/view/exif.h"
 #include "explorer/view/settings.h"
 
 #include <shellapi.h>
@@ -10,6 +11,7 @@
 #include <winrt/base.h>
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <map>
 #include <mutex>
@@ -178,8 +180,11 @@ void withFfmpeg(const std::wstring& path, int size, Picture& p) {
     const std::wstring type = typeOf(path);
     const bool moving = oneOf(type, Moving);
     if (type.empty() || (!moving && !oneOf(type, Others))) return;
-    // Two at a time, so the quick ones aren't kept waiting behind it.
-    static std::counting_semaphore<2>& turn = *new std::counting_semaphore<2>(2);
+    // Two at a time, so the quick ones aren't kept waiting behind it. Those of
+    // phones wait for each other only.
+    static std::counting_semaphore<2>&near_ = *new std::counting_semaphore<2>(2), &far_ = *new std::counting_semaphore<2>(1);
+    const wchar_t root[] = {path[0], L':', L'\\', 0};
+    auto& turn = GetDriveTypeW(root) == DRIVE_FIXED ? near_ : far_;
     turn.acquire();
     // The first frame is often black; a short one has nothing at a second in.
     if (!moving || (!runFfmpeg(path, size, 1, p) && !p.late)) runFfmpeg(path, size, 0, p);
@@ -418,13 +423,92 @@ Picture iconOf(const std::wstring& path, int size, bool own) {
     return p.pixels.empty() ? typeIcon(path, size) : p;
 }
 
+// Until when a drive that didn't answer is left alone.
+std::atomic<uint64_t> g_rest[26];
+int driveOf(const std::wstring& path) { return path.empty() ? 0 : (path[0] | 32) >= L'a' && (path[0] | 32) <= L'z' ? (path[0] | 32) - L'a' : 0; }
+bool isFar(const std::wstring& path) {
+    const wchar_t root[] = {path[0], L':', L'\\', 0};
+    return GetDriveTypeW(root) != DRIVE_FIXED;
+}
+
+// Decodes a picture in memory, no larger than it's needed, the right way up.
+bool decode(const BYTE* data, size_t n, int size, int turn, Picture& p) {
+    winrt::com_ptr<IWICStream> stream;
+    winrt::com_ptr<IWICBitmapDecoder> decoder;
+    winrt::com_ptr<IWICBitmapFrameDecode> frame;
+    winrt::com_ptr<IWICBitmapScaler> scaled;
+    winrt::com_ptr<IWICFormatConverter> pixels;
+    winrt::com_ptr<IWICBitmap> held;
+    winrt::com_ptr<IWICBitmapFlipRotator> turned;
+    UINT w = 0, h = 0;
+    if (!wic() || FAILED(wic()->CreateStream(stream.put())) || FAILED(stream->InitializeFromMemory((BYTE*)data, (DWORD)n)) ||
+        FAILED(wic()->CreateDecoderFromStream(stream.get(), nullptr, WICDecodeMetadataCacheOnDemand, decoder.put())) || FAILED(decoder->GetFrame(0, frame.put())) ||
+        FAILED(frame->GetSize(&w, &h)) || !w || !h)
+        return false;
+    const double k = std::min({1.0, (double)size / std::min(w, h), 2048.0 / std::max(w, h)});
+    static constexpr WICBitmapTransformOptions Turns[] = {WICBitmapTransformRotate0, WICBitmapTransformRotate0, WICBitmapTransformFlipHorizontal, WICBitmapTransformRotate180, WICBitmapTransformFlipVertical,
+                                                         (WICBitmapTransformOptions)(WICBitmapTransformRotate90 | WICBitmapTransformFlipHorizontal), WICBitmapTransformRotate90,
+                                                         (WICBitmapTransformOptions)(WICBitmapTransformRotate270 | WICBitmapTransformFlipHorizontal), WICBitmapTransformRotate270};
+    if (FAILED(wic()->CreateBitmapScaler(scaled.put())) ||
+        FAILED(scaled->Initialize(frame.get(), std::max(1u, (UINT)(w * k)), std::max(1u, (UINT)(h * k)), WICBitmapInterpolationModeFant)) ||
+        FAILED(wic()->CreateFormatConverter(pixels.put())) ||
+        FAILED(pixels->Initialize(scaled.get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom)) ||
+        FAILED(wic()->CreateBitmapFromSource(pixels.get(), WICBitmapCacheOnLoad, held.put())) || FAILED(wic()->CreateBitmapFlipRotator(turned.put())) ||
+        FAILED(turned->Initialize(held.get(), Turns[std::clamp(turn, 1, 8)])) || FAILED(turned->GetSize(&w, &h)))
+        return false;
+    p.pixels.resize((size_t)w * h);
+    if (FAILED(turned->CopyPixels(nullptr, w * 4, w * h * 4, (BYTE*)p.pixels.data()))) return p.pixels.clear(), false;
+    p.width = w, p.height = h;
+    return true;
+}
+
+// A photo on a phone. The small one inside it comes with the first part of the
+// file, which is quick over Wi-Fi; all of it is fetched only when that won't do.
+void farPhoto(const std::wstring& path, int size, Picture& p) {
+    constexpr size_t First = 128 << 10, Most = 24 << 20;
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    auto trouble = [&](DWORD e) {
+        p.late = true;
+        if (e != ERROR_FILE_NOT_FOUND && e != ERROR_PATH_NOT_FOUND && e != ERROR_ACCESS_DENIED && e != ERROR_SHARING_VIOLATION) g_rest[driveOf(path)] = GetTickCount64() + 60000;
+    };
+    if (f == INVALID_HANDLE_VALUE) return trouble(GetLastError());
+    LARGE_INTEGER all{};
+    GetFileSizeEx(f, &all);
+    std::vector<BYTE> data;
+    auto upTo = [&](size_t want) {
+        want = (size_t)std::min<uint64_t>(want, all.QuadPart);
+        while (data.size() < want) {
+            const size_t was = data.size();
+            data.resize(std::min(want, was + (1 << 20)));
+            DWORD got = 0;
+            const bool ok = ReadFile(f, data.data() + was, (DWORD)(data.size() - was), &got, nullptr);
+            const DWORD e = ok ? 0 : GetLastError();
+            data.resize(was + got);
+            if (!ok) return trouble(e), false;
+            if (!got) break;
+        }
+        return true;
+    };
+    Picture tiny;
+    if (upTo(First)) {
+        const Exif x = exifOf(data.data(), data.size());
+        if (x.size) decode(data.data() + x.at, x.size, size, x.turn, tiny);
+        // Good enough when it needn't be drawn much larger than it is.
+        if (!tiny.pixels.empty() && std::min(tiny.width, tiny.height) * 5 >= size * 4) p = std::move(tiny);
+        else if ((uint64_t)all.QuadPart <= Most && upTo(Most)) decode(data.data(), data.size(), size, x.turn, p);
+    }
+    CloseHandle(f);
+    if (p.pixels.empty() && !tiny.pixels.empty()) p.pixels = std::move(tiny.pixels), p.width = tiny.width, p.height = tiny.height;
+}
+
 Picture make(const std::wstring& path, int size, int what) {
     if (what >= Icon) return iconOf(path, size, what == OwnIcon);
     const bool video = what == Video;
     Picture p;
     wchar_t root[] = {path[0], L':', L'\\', 0};
-    // Making one for a phone would fetch the whole file over Wi-Fi.
+    // Windows would fetch the whole file over Wi-Fi to make one for a phone.
     bool phone = GetDriveTypeW(root) != DRIVE_FIXED;
+    if (phone && g_rest[driveOf(path)] > GetTickCount64()) return p.late = true, p;
     winrt::com_ptr<IPropertyStore> about;
     if (video && !phone && SUCCEEDED(SHGetPropertyStoreFromParsingName(path.c_str(), nullptr, GPS_DEFAULT, IID_PPV_ARGS(about.put())))) {
         static constexpr PROPERTYKEY Duration{{0x64440490, 0x4C8B, 0x11D1, {0x8B, 0x70, 0x08, 0x00, 0x36, 0xB1, 0x1A, 0x03}}, 3};
@@ -437,7 +521,8 @@ Picture make(const std::wstring& path, int size, int what) {
     HBITMAP b = nullptr;
     if (FAILED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(item.put()))) ||
         FAILED(item->GetImage({size, size}, SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK | (phone ? SIIGBF_INCACHEONLY : 0), &b)) || !b) {
-        if (!phone) withFfmpeg(path, size, p);
+        if (phone && oneOf(typeOf(path), L".jpg.jpeg.png.webp.gif.bmp.heic.heif.avif.")) farPhoto(path, size, p);
+        else withFfmpeg(path, size, p);
         return p;
     }
     copy(b, p);
@@ -483,21 +568,32 @@ struct Thumbs::State {
     size_t bytes = 0;
     uint64_t clock = 0;
     bool stop = false;
+    int far_ = 0, threads = 1;  // At work on phones, and all of them.
+    // The one to do next: the latest asked for, but phones never keep every
+    // thread, since one that is gone takes many seconds to say so.
+    std::vector<Job>::iterator pick() {
+        for (auto it = queue.end(); it != queue.begin();)
+            if (--it; far_ < threads - 1 || it->what >= Icon || !isFar(it->path)) return it;
+        return queue.end();
+    }
 };
 
 Thumbs::Thumbs(std::function<void()> made) : m_state(std::make_shared<State>()) {
     m_state->made = std::move(made);
-    const int threads = std::clamp((int)std::thread::hardware_concurrency() / 2, 2, 6);
+    const int threads = m_state->threads = std::clamp((int)std::thread::hardware_concurrency() / 2, 2, 6);
     for (int i = 0; i < threads; i++)
         std::thread([s = m_state, i] {
             CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             std::unique_lock g(s->lock);
             for (;;) {
-                s->wake.wait(g, [&] { return s->stop || !s->queue.empty(); });
+                std::vector<State::Job>::iterator at;
+                s->wake.wait(g, [&] { return s->stop || (at = s->pick()) != s->queue.end(); });
                 if (s->stop) break;
-                State::Job job = std::move(s->queue.back());
-                s->queue.pop_back();
+                State::Job job = std::move(*at);
+                s->queue.erase(at);
+                const bool phone = job.what < Icon && isFar(job.path);
+                s->far_ += phone;
                 g.unlock();
                 auto fresh = std::make_shared<Picture>();
                 if (job.what >= Icon) {
@@ -514,6 +610,7 @@ Thumbs::Thumbs(std::function<void()> made) : m_state(std::make_shared<State>()) 
                 }
                 std::shared_ptr<const Picture> p = std::move(fresh);
                 g.lock();
+                if (phone && s->far_-- == s->threads - 1) s->wake.notify_one();
                 if (s->stop) break;
                 auto& e = s->entries[job.key];
                 if (job.what >= Icon && e.picture) {

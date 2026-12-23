@@ -58,6 +58,31 @@ This mod only loads the Filet-Explorer program. Install it with
 - checkNetwork: true
   $name: Check network drives first
   $description: A dead drive can't freeze the others
+- keepNetwork: false
+  $name: Keep Filet drives indexed
+  $description: Needs the free Filet Desktop Network Tool, which makes drives of your phones (uukjtisa.github.io/filet/pc/). They are read folder by folder over Wi-Fi, so they can be searched at once. Pause it any time at the bottom of Home
+- indexEvery: 6h
+  $name: Read Filet drives again every
+  $description: Lower is fresher, but uses more of a phone's battery and Wi-Fi. Higher is gentler, but new files take longer to show up. The settings on Home show how long each drive really takes
+  $options:
+  - 1h: 1 hour, freshest, for phones that are often charging
+  - 6h: 6 hours, a good middle
+  - 12h: 12 hours, for a slow phone or a weak battery
+  - 1d: 1 day, lightest, if you rarely look for new files
+- phonesInNew: true
+  $name: Phone files in New files
+- phonesInPhotos: true
+  $name: Phone files in Photos
+- phonesInVideos: true
+  $name: Phone files in Videos
+- phonesInAudio: true
+  $name: Phone files in Audio
+- phonesInDocuments: true
+  $name: Phone files in Documents
+- phonesInArchives: true
+  $name: Phone files in Archives
+- phonesInApps: true
+  $name: Phone files in Apps
 - ffmpeg: true
   $name: Video previews with ffmpeg
   $description: Used only when it is on this PC

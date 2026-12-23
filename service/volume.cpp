@@ -92,7 +92,7 @@ bool Volume::extents(std::vector<std::pair<int64_t, int64_t>>& out) {
     return ok;
 }
 
-bool Volume::scan(core::Store& store, Journal& resume) {
+bool Volume::scan(core::Store& store, Journal& resume, const std::function<bool()>& enough) {
     // The journal's position is taken before the scan, and a little earlier:
     // the disk can be some seconds behind what NTFS holds in memory, and
     // following the journal from there corrects what the scan read too soon.
@@ -119,6 +119,7 @@ bool Volume::scan(core::Store& store, Journal& resume) {
     for (auto [lcn, clusters] : runs) {
         uint64_t left = (uint64_t)clusters * cluster, offset = (uint64_t)lcn * cluster;
         while (left && slot < valid) {
+            if (enough && enough()) return false;
             DWORD want = (DWORD)std::min<uint64_t>(left, Chunk), got = 0;
             LARGE_INTEGER where;
             where.QuadPart = (LONGLONG)offset;

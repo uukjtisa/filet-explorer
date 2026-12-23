@@ -19,9 +19,9 @@ constexpr uint32_t kMaxQuestion = 4 << 20;
 constexpr uint32_t kMaxAnswer = 4 << 20;
 constexpr uint32_t kMaxHits = 1000;
 
-enum class Op : uint8_t { Status = 1, Search = 2, Counts = 3, Remember = 4, Set = 5 };
+enum class Op : uint8_t { Status = 1, Search = 2, Counts = 3, Remember = 4, Set = 5, Keep = 6 };
 enum class Reply : uint8_t { Ok = 0, BadQuestion = 1, OtherVersion = 2 };
-enum class State : uint8_t { Building = 0, Ready = 1, Unavailable = 2 };
+enum class State : uint8_t { Building = 0, Ready = 1, Unavailable = 2, Off = 3 };
 enum class Order : uint8_t { Relevance = 0, NewestCreated = 1, NewestModified = 2, Name = 3, Largest = 4 };
 enum HitFlag : uint8_t { Folder = 1, HiddenFile = 2, Remembered = 4 };
 

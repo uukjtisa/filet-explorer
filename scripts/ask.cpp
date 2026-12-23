@@ -1,7 +1,8 @@
 // Asks the running index, as the Explorer mod does.
-//   ask status | ask counts | ask search <query> [folder] | ask new
+//   ask status | ask set <setting> <value> | ask counts | ask search <query> [folder] | ask new
 #include <chrono>
 #include <cstdio>
+#include <ctime>
 #include <string>
 
 #include "protocol/client.h"
@@ -22,6 +23,17 @@ int wmain(int argc, wchar_t** argv) {
         std::vector<protocol::Drive> d;
         if (!c.status(d)) return puts("no answer"), 1;
         for (auto& v : d) printf("%c: state %d, %d%%, %u files\n", v.letter, (int)v.state, v.percent, v.files);
+    } else if (what == L"set" && argc == 4) {
+        puts(c.set(utf8(argv[2]).c_str(), _wtoi(argv[3])) ? "set" : "refused");
+    } else if (what == L"remember" && argc > 2) {  // As if a folder held these files, each with "name|days old".
+        protocol::Listing l;
+        l.folder = utf8(argv[2]);
+        for (int i = 3; i < argc; i++) {
+            std::string n = utf8(argv[i]);
+            const size_t cut = n.find('|');
+            l.entries.push_back({n.substr(0, cut), 1000, (uint32_t)(time(nullptr) - (cut == std::string::npos ? 0 : atoi(n.c_str() + cut + 1) * 86400)), 0});
+        }
+        puts(c.remember(l) ? "kept" : "refused");
     } else if (what == L"counts") {
         uint32_t n[9];
         if (!c.counts(n)) return puts("no answer"), 1;
