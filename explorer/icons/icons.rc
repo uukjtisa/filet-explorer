@@ -1,0 +1,9 @@
+// The number is the order in view.cpp and attach.cpp.
+101 ICON "photos.ico"
+102 ICON "videos.ico"
+103 ICON "audio.ico"
+104 ICON "documents.ico"
+105 ICON "archives.ico"
+106 ICON "apps.ico"
+107 ICON "new.ico"
+108 ICON "recent.ico"
