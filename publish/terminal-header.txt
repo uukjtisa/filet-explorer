@@ -28,8 +28,6 @@ a web browser.
 * A window with **one tab** moves along with that tab, and can be dropped into another.
 * **Esc** puts a pulled-out tab back.
 
-The same for File Explorer: *Browser-Like Explorer Tabs*.
-
 ## Good to know
 
 * Made and tested on Windows Terminal 1.25 and Windows 11 26H2 (build 26300).
@@ -37,6 +35,8 @@ The same for File Explorer: *Browser-Like Explorer Tabs*.
   missing, the mod does nothing and the tabs drag as they always did.
 * **Turn it on or off while Terminal is closed** if something important runs in it.
   All Terminal windows are one program, so a crash would close every tab.
+* Made for tabs in the title bar, which is how Terminal comes.
+* A window that was open before the mod was turned on may need to be reopened.
 * While a tab is being carried you see a still picture of it.
 * Dragging a single tab doesn't snap its window to the side of the screen. The empty
   part of the title bar still does.

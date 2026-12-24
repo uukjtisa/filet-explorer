@@ -1,6 +1,7 @@
 # Takes Filet-Explorer off this PC. Run as administrator.
 #   -KeepIndex  leaves the saved index, for a quicker install later
-param([switch]$KeepIndex, [string]$Log)
+#   -FromSetup  leaves the installer's own folder, which takes itself away
+param([switch]$KeepIndex, [switch]$FromSetup, [string]$Log)
 if ($Log) { Start-Transcript $Log -Force | Out-Null }
 $id = 'local@filet-explorer'
 $m = "HKLM:\SOFTWARE\Windhawk\Engine\Mods\$id"
@@ -21,7 +22,9 @@ if (-not $KeepIndex) { Remove-Item "$env:ProgramData\Filet-Explorer" -Recurse -F
 # Back returns to, and settings.
 Remove-Item "$env:LOCALAPPDATA\Filet-Explorer", HKCU:\Software\Filet-Explorer -Recurse -Force -EA SilentlyContinue
 # Open folder windows may still hold the page's file.
-Remove-Item "$env:ProgramFiles\Filet-Explorer" -Recurse -Force -EA SilentlyContinue
-if (Test-Path "$env:ProgramFiles\Filet-Explorer") { 'Removed. One file is still in use; delete C:\Program Files\Filet-Explorer after signing out.' }
+$program = "$env:ProgramFiles\Filet-Explorer"
+Get-ChildItem $program -EA SilentlyContinue | Where-Object { -not ($FromSetup -and $_.Name -eq 'setup') } | Remove-Item -Recurse -Force -EA SilentlyContinue
+if (-not (Get-ChildItem $program -EA SilentlyContinue)) { Remove-Item $program -EA SilentlyContinue }
+if (Get-ChildItem $program -Filter *.dll -EA SilentlyContinue) { "Removed. One file is still in use; delete $program after signing out." }
 else { 'Removed.' }
 if ($Log) { Stop-Transcript | Out-Null }
