@@ -32,7 +32,7 @@ namespace {
 constexpr wchar_t kClass[] = L"FiletExplorerView";
 constexpr UINT WM_DATA = WM_APP + 1, WM_NAMED = WM_APP + 2, WM_UNKEPT = WM_APP + 3, WM_PIN = WM_APP + 4;
 constexpr wchar_t Bin[] = L"::{645FF040-5081-101B-9F08-00AA002F954E}";
-constexpr UINT_PTR SayTimer = 7, BusyTimer = 8, OpenTimer = 0xFE1, GrabTimer = 0xFE2;
+constexpr UINT_PTR SayTimer = 7, BusyTimer = 8, OpenTimer = 0xFE1, GrabTimer = 0xFE2, ReadTimer = 0xFE3;
 
 // The mock's colours (docs/design/mockups/filet-explorer-home-mock.html, :root).
 struct Palette {
@@ -191,6 +191,13 @@ public:
                     return 0;
                 }
                 if (w == OpenTimer) return opening(), 0;
+                if (w == ReadTimer) {
+                    // Drawing asks for the next one, and stops once nothing is read.
+                    if (!seen(m_hwnd)) return SetTimer(m_hwnd, ReadTimer, 700, nullptr), 0;
+                    KillTimer(m_hwnd, ReadTimer);
+                    InvalidateRect(m_hwnd, nullptr, FALSE);
+                    return 0;
+                }
                 if (w == GrabTimer) return edge(), 0;
                 if (w != SayTimer) break;
                 KillTimer(m_hwnd, SayTimer);
@@ -1604,6 +1611,43 @@ private:
         return !shut;
     }
 
+    // What shows that a drive is being read: a ring that turns, and a light that
+    // runs along its bar. Still for those who turned animations off in Windows.
+    static bool moving() {
+        BOOL on = TRUE;
+        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &on, 0);
+        return on;
+    }
+    void spinner(float x, float y) {
+        constexpr float R = 5.5f;
+        if (!m_arc) {
+            winrt::com_ptr<ID2D1GeometrySink> to;
+            if (FAILED(m_d2d->CreatePathGeometry(m_arc.put())) || FAILED(m_arc->Open(to.put()))) return m_arc = nullptr, void();
+            to->BeginFigure({0, -R}, D2D1_FIGURE_BEGIN_HOLLOW);
+            to->AddArc({{R, 0}, {R, R}, 0, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL});
+            to->EndFigure(D2D1_FIGURE_END_OPEN);
+            to->Close();
+        }
+        color(m_p.track);
+        m_target->DrawEllipse({{x, y}, R, R}, m_brush.get(), 1.8f);
+        const bool on = moving();
+        m_target->SetTransform(D2D1::Matrix3x2F::Rotation(on ? (float)(GetTickCount64() % 1000) * .36f : 0) * D2D1::Matrix3x2F::Translation(x, y));
+        color(m_p.accent);
+        m_target->DrawGeometry(m_arc.get(), m_brush.get(), 1.8f);
+        m_target->SetTransform(D2D1::Matrix3x2F::Identity());
+        if (on) SetTimer(m_hwnd, ReadTimer, 50, nullptr);
+    }
+    void shine(Rect bar) {
+        if (!moving()) return;
+        const float wide = 70, from = bar.left - wide + (bar.right - bar.left + wide) * (float)(GetTickCount64() % 1700) / 1700;
+        const D2D1::ColorF lit(m_p.bg < 0x808080 ? 0xFFFFFF : m_p.accent, .7f), none(m_p.bg < 0x808080 ? 0xFFFFFF : m_p.accent, 0);
+        const D2D1_GRADIENT_STOP stops[] = {{0, none}, {.7f, lit}, {1, none}};
+        winrt::com_ptr<ID2D1GradientStopCollection> all;
+        winrt::com_ptr<ID2D1LinearGradientBrush> light;
+        if (FAILED(m_target->CreateGradientStopCollection(stops, 3, all.put())) || FAILED(m_target->CreateLinearGradientBrush({{from, 0}, {from + wide, 0}}, all.get(), light.put()))) return;
+        m_target->FillRoundedRectangle({bar, 2.5f, 2.5f}, light.get());
+    }
+
     void card(Rect r, const Place& p) {
         spot(r, Do::Drive, p.path);
         const auto since = GetTickCount64() - m_openingAt;
@@ -1615,6 +1659,9 @@ private:
         if (auto* b = p.icon ? bitmap(p.icon) : nullptr)
             m_target->DrawBitmap(b, tight ? Rect{r.left + 11, mid - 18, r.left + 47, mid + 18} : big_ ? Rect{r.left + 14, mid - 28, r.left + 70, mid + 28} : Rect{r.left + 14, mid - 21, r.left + 56, mid + 21}, fade);
         float x = r.left + (tight ? 56 : big_ ? 84 : 70), right = r.right - (tight ? 8 : 12);
+        const bool read = !busy && p.network && !m_paused && std::any_of(m_network.begin(), m_network.end(), [&](auto& d) { return d.letter == p.path[0] && d.state == crawl::Reading; });
+        const float ring = right - 6;
+        if (read) right -= 18;
         std::wstring name = p.name, value, note;
         // Said beside the name for the kinds of drive that aren't ordinary.
         std::wstring kind = p.system == L"CDFS" || p.system == L"UDF" ? p.system : L"";
@@ -1633,6 +1680,7 @@ private:
         float used = text(name, {x, y0, right - own, y0 + 16}, {.color = m_p.text2}).width;
         if (own) text(letter, {x + used, y0, right, y0 + 16}, {.color = m_p.text2}), used += own;
         if (!kind.empty() && used + 40 < room) text(kind, {x + used + 5, y0 + 1, right, y0 + 16}, {.size = 10.5f, .color = m_p.text3});
+        if (read) right += 18, spinner(ring, y0 + 8);
         float y = y0 + 16;
         const float big = tight ? 15.5f : big_ ? 20.0f : 17.0f;
         if (!note.empty() && p.sized && text(value, {0, 0, 300, 22}, {.size = big, .weight = 600, .draw = false}).width + 5 + text(note, {0, 0, 300, 22}, {.size = 11.5f, .draw = false}).width > room) note = L"free";
@@ -1649,6 +1697,7 @@ private:
                 float part = 1 - (float)((double)p.free / (double)p.total);
                 if (part > .01f) fill({bar.left, bar.top, bar.left + (bar.right - bar.left) * part, bar.bottom}, part > .9f ? m_p.red : m_p.blue, 2.5f);
             }
+            if (read) shine(bar);
         }
     }
 
@@ -2753,6 +2802,7 @@ private:
     winrt::com_ptr<IDWriteFactory> m_write;
     winrt::com_ptr<ID2D1HwndRenderTarget> m_target;
     winrt::com_ptr<ID2D1SolidColorBrush> m_brush, m_mark;
+    winrt::com_ptr<ID2D1PathGeometry> m_arc;
     std::map<std::tuple<int, int, bool>, winrt::com_ptr<IDWriteTextFormat>> m_formats;
     std::map<std::tuple<std::wstring, int, int, int, int, std::wstring>, winrt::com_ptr<IDWriteTextLayout>> m_texts;
     std::map<std::pair<int, int>, winrt::com_ptr<IDWriteInlineObject>> m_dots;

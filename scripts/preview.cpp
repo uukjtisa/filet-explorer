@@ -1,7 +1,8 @@
 // The page in a window of its own, to work on it without touching Explorer.
 //   preview [query] [folder] [--shot <png-less raw bmp> <ms>]
 //   preview --do <name> "w2000 s t860,28 z-5 s"   off the screen: waits, takes
-//   pictures (<name>-0.bmp and on), taps, turns the wheel over the right side, r refreshes
+//   pictures (<name>-0.bmp and on), taps, turns the wheel over the right side, r refreshes,
+//   b times a frame (<name>.txt)
 #include <windows.h>
 #include <dwmapi.h>
 #include <objbase.h>
@@ -86,6 +87,19 @@ static void steps(HWND w, const std::wstring& name, const std::wstring& all) {
         RECT r;
         GetClientRect(g_view, &r);
         if (s[0] == L'w') idle(_wtoi(s.c_str() + 1));
+        if (s[0] == L'b') {  // What 100 frames cost, in time and in work.
+            auto used = [] {
+                FILETIME made, ended, kernel, user;
+                GetProcessTimes(GetCurrentProcess(), &made, &ended, &kernel, &user);
+                return (((uint64_t)kernel.dwHighDateTime << 32) + kernel.dwLowDateTime + ((uint64_t)user.dwHighDateTime << 32) + user.dwLowDateTime) / 1e4;
+            };
+            const auto from = GetTickCount64();
+            const double cpu = used();
+            for (int i = 0; i < 100; i++) RedrawWindow(g_view, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+            FILE* o = _wfopen((name + L".txt").c_str(), L"wb");
+            fprintf(o, "a frame: %.2f ms, %.2f ms of processor\n", (GetTickCount64() - from) / 100.0, (used() - cpu) / 100);
+            fclose(o);
+        }
         if (s[0] == L'r') FexRefresh(g_view), idle(1200);
         if (s[0] == L's') idle(150), shot((name + L"-" + std::to_wstring(shots++) + L".bmp").c_str());
         if (s[0] == L't') {
