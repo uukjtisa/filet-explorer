@@ -25,8 +25,12 @@ that move like a browser's. By the maker of [Filet](https://github.com/uukjtisa/
 - Shift starts from the last file you clicked and keeps what was already selected, in folders and on the desktop.
 
 **Tabs**, as mods of their own
-- *Explorer browser tabs*: drag to reorder, pull a tab out into its own window, drop it into another.
-- *Terminal tabs*: the same for Windows Terminal.
+- *Browser-Like Explorer Tabs*: drag to reorder, pull a tab out into its own window, drop it into another.
+- *Browser-Like Terminal Tabs*: the same for Windows Terminal, with what runs in the tab kept running.
+
+![An Explorer tab is moved along the strip, pulled out into a window, and dropped back in](docs/media/explorer-tabs.gif)
+
+![The same with a tab of Windows Terminal](docs/media/terminal-tabs.gif)
 
 Every switch is in the panel behind the gear on Home, and in Windhawk's settings for the mod.
 
@@ -68,7 +72,7 @@ sends nothing anywhere. Programs running as you can ask it for any file name on 
 | `service/` | the index: reads the drives and follows changes |
 | `core/` | search, ranking and categories, without any Windows UI |
 | `explorer/` | the page, and the Windhawk mods |
-| `publish/` | the Explorer tab mod, as one file |
+| `publish/` | the two tab mods as Windhawk's market takes them, one file each |
 | `protocol/` | how the page and the service talk |
 | `tests/` | run `build\Release\*_tests.exe` |
 

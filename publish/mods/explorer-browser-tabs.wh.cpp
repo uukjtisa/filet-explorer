@@ -7,6 +7,7 @@
 // @github          https://github.com/uukjtisa
 // @include         explorer.exe
 // @architecture    x86-64
+// @license         GPL-3.0-only
 // @compilerOptions -lruntimeobject -lole32 -loleaut32 -lshlwapi -lshell32 -ladvapi32 -lgdi32 -ldwmapi -lcomctl32
 // ==/WindhawkMod==
 
@@ -18,12 +19,16 @@ File Explorer drags its tabs with the drag and drop made for files: you move a
 picture, and nothing happens until you let go. This makes them behave as tabs do
 in a web browser.
 
+![A tab is moved along the strip, pulled out into a window, and dropped back in](https://raw.githubusercontent.com/uukjtisa/filet-explorer/master/docs/media/explorer-tabs.gif)
+
 * **Slide** a tab along the strip. It stays under the mouse and the others move aside.
 * **Pull it out** and it becomes a window, under the mouse from the start.
 * **Drop it into another window.** Its tabs make room where yours will land, and the
   window already shows your folder while you hold it.
 * A window with **one tab** moves along with that tab, and can be dropped into another.
 * **Esc** puts a pulled-out tab back.
+
+The same for Windows Terminal: *Browser-Like Terminal Tabs*.
 
 ## Good to know
 
@@ -71,7 +76,7 @@ namespace MUX = winrt::Microsoft::UI::Xaml;
 namespace MUXC = MUX::Controls;
 using winrt::Windows::Foundation::IInspectable;
 
-// How far before a drag begins, and before a tab leaves its strip. Peek's own.
+// How far before a drag begins, and before a tab leaves its strip.
 constexpr double Start = 5, Leave = 22;
 
 std::atomic<bool> g_unloading = false;
@@ -596,7 +601,7 @@ private:
         m_dragging = true;
         // As in a browser the held tab is the open one, and only that is drawn solid.
         m_openedAt = view.SelectedIndex() == m_held ? 0 : GetTickCount64();
-        m_frames = 0;
+        m_frames = m_outAt = 0;
         m_wantsOut = false;
         view.SelectedIndex(m_held);
         view.CapturePointer(a.Pointer());
@@ -640,6 +645,15 @@ private:
             }
         }
         if (m_torn) return;
+        auto view = View();
+        const bool out = m_slots.size() > 1 && (p.Y < -Leave || p.Y > view.ActualHeight() + Leave);
+        if (out && !m_wantsOut) m_outAt = m_frames;
+        m_wantsOut = out;
+        m_seen = p;
+        if (out) {
+            if (Drawn()) TearOff(p);
+            return;
+        }
         auto& held = m_slots[m_held];
         double first = m_slots.front().left, last = m_slots.back().left + m_slots.back().width - held.width;
         double left = std::clamp(held.left + p.X - m_from.X, first, std::max(first, last));
@@ -658,14 +672,11 @@ private:
                 m_slots[i].want = i > m_held && i <= to ? -held.width : i < m_held && i >= to ? held.width : 0;
             }
         }
-        auto view = View();
-        m_wantsOut = m_slots.size() > 1 && (p.Y < -Leave || p.Y > view.ActualHeight() + Leave);
-        m_seen = p;
-        if (m_wantsOut && Drawn()) TearOff(p);
     }
     // A tab that wasn't the open one takes a moment to be drawn as such, and the
-    // picture of it is taken from the screen.
-    bool Drawn() { return !m_openedAt || (m_frames >= 4 && GetTickCount64() - m_openedAt >= 250); }
+    // picture of it is taken from the screen. That is a frame or two behind, so
+    // the tab stays where it is on its way out until the screen has caught up.
+    bool Drawn() { return m_frames - m_outAt >= 3 && (!m_openedAt || (m_frames >= 4 && GetTickCount64() - m_openedAt >= 250)); }
 
     // Every tab covers a third of what is left each sixtieth of a second, which
     // eases out by itself. The held one is wherever the mouse is.
@@ -681,6 +692,7 @@ private:
             else still = false;
             s.item.Translation({(float)s.now, 0, 0});
         }
+        CutUnderHeld();
         // The strip is only as wide as its tabs and cuts off the rest, so it makes
         // room as they do. The + button beside it moves along.
         if (m_list && (m_torn || m_hosting || m_leaving)) {
@@ -705,6 +717,26 @@ private:
         }
         if (m_ending && still) return Finish();
         if (m_leaving && still) Settle();
+    }
+
+    // The open tab is a little see-through, so what it covers of a neighbour is cut.
+    void CutUnderHeld() {
+        if (m_held < 0 || m_held >= (int)m_slots.size() || !m_dragging) return;
+        const auto& held = m_slots[m_held];
+        const double l = held.left + held.now, r = l + held.width;
+        for (int i = 0; i < (int)m_slots.size(); i++) {
+            if (i == m_held) continue;
+            auto& s = m_slots[i];
+            const double a = s.left + s.now, b = a + s.width;
+            if (m_torn || r <= a || l >= b) {
+                if (s.item.Clip()) s.item.Clip(nullptr);
+                continue;
+            }
+            const double from = l <= a ? r - a : 0, to = l <= a ? s.width : l - a;
+            MUX::Media::RectangleGeometry seen;
+            seen.Rect({(float)from, -50, (float)std::max(0.0, to - from), 200});
+            s.item.Clip(seen);
+        }
     }
 
     // Whatever may let other messages in, as opening a window or a folder does,
@@ -775,6 +807,7 @@ private:
         for (auto& s : m_slots) {
             s.item.Translation({0, 0, 0});
             s.item.Opacity(1);
+            s.item.Clip(nullptr);
             MUXC::Canvas::SetZIndex(s.item, 0);
         }
         if (m_list) m_list.ClearValue(MUX::FrameworkElement::WidthProperty());
@@ -1110,7 +1143,7 @@ private:
     MUXC::TabViewItem m_down{nullptr};
     winrt::Windows::Foundation::Point m_from{}, m_seen{};  // Pressed at, last seen at.
     ULONGLONG m_openedAt = 0;  // When the held tab became the open one; 0 if it was.
-    int m_frames = 0;
+    int m_frames = 0, m_outAt = 0;
     ULONGLONG m_letGoAt = 0;
     bool m_soon = false;
     bool m_wantsOut = false;

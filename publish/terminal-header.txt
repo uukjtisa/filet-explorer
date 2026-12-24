@@ -1,0 +1,44 @@
+// ==WindhawkMod==
+// @id              terminal-browser-tabs
+// @name            Browser-Like Terminal Tabs
+// @description     Drag Windows Terminal's tabs as in a web browser: they slide aside, pull out into a window, and drop into any other window, with what runs in them kept running
+// @version         1.0
+// @author          Niccc2007
+// @github          https://github.com/uukjtisa
+// @include         WindowsTerminal.exe
+// @architecture    x86-64
+// @license         GPL-3.0-only
+// @compilerOptions -lruntimeobject -lole32 -loleaut32 -lgdi32 -ldwmapi
+// ==/WindhawkMod==
+
+// ==WindhawkModReadme==
+/*
+# Browser-Like Terminal Tabs
+
+Windows Terminal drags its tabs with the drag and drop made for files: you move a
+label, and nothing happens until you let go. This makes them behave as tabs do in
+a web browser.
+
+![A tab is moved along the strip, pulled out into a window, and dropped back in](https://raw.githubusercontent.com/uukjtisa/filet-explorer/master/docs/media/terminal-tabs.gif)
+
+* **Slide** a tab along the strip. It stays under the mouse and the others move aside.
+* **Pull it out** and it becomes a window, under the mouse from the start.
+* **Drop it into another window.** Its tabs make room where yours will land.
+* **What runs in the tab keeps running.** The move is done by Terminal's own code.
+* A window with **one tab** moves along with that tab, and can be dropped into another.
+* **Esc** puts a pulled-out tab back.
+
+The same for File Explorer: *Browser-Like Explorer Tabs*.
+
+## Good to know
+
+* Made and tested on Windows Terminal 1.25 and Windows 11 26H2 (build 26300).
+* It uses parts of Terminal that can change with an update. If one of them is
+  missing, the mod does nothing and the tabs drag as they always did.
+* **Turn it on or off while Terminal is closed** if something important runs in it.
+  All Terminal windows are one program, so a crash would close every tab.
+* While a tab is being carried you see a still picture of it.
+* Dragging a single tab doesn't snap its window to the side of the screen. The empty
+  part of the title bar still does.
+*/
+// ==/WindhawkModReadme==

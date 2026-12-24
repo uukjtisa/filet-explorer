@@ -49,7 +49,7 @@ namespace MUX = winrt::Windows::UI::Xaml;
 namespace MUXC = MUX::Controls;
 using winrt::Windows::Foundation::IInspectable;
 
-// How far before a drag begins, and before a tab leaves its strip. Peek's own.
+// How far before a drag begins, and before a tab leaves its strip.
 constexpr double Start = 5, Leave = 22;
 
 std::atomic<bool> g_unloading = false;
@@ -526,7 +526,7 @@ private:
         m_dragging = true;
         // As in a browser the held tab is the open one, and only that is drawn solid.
         m_openedAt = view.SelectedIndex() == m_held ? 0 : GetTickCount64();
-        m_frames = 0;
+        m_frames = m_outAt = 0;
         m_wantsOut = false;
         view.SelectedIndex(m_held);
         view.CapturePointer(a.Pointer());
@@ -569,6 +569,14 @@ private:
             }
         }
         if (m_torn) return;
+        const bool out = p.Y < -Leave || p.Y > view.ActualHeight() + Leave;
+        if (out && !m_wantsOut) m_outAt = m_frames;
+        m_wantsOut = out;
+        m_seen = p;
+        if (out) {
+            if (Drawn()) TearOff(p);
+            return;
+        }
         auto& held = m_slots[m_held];
         double first = m_slots.front().left, last = m_slots.back().left + m_slots.back().width - held.width;
         double left = std::clamp(held.left + p.X - m_from.X, first, std::max(first, last));
@@ -587,13 +595,11 @@ private:
                 m_slots[i].want = i > m_held && i <= to ? -held.width : i < m_held && i >= to ? held.width : 0;
             }
         }
-        m_wantsOut = p.Y < -Leave || p.Y > view.ActualHeight() + Leave;
-        m_seen = p;
-        if (m_wantsOut && Drawn()) TearOff(p);
     }
     // A tab that wasn't the open one takes a moment to be drawn as such, and the
-    // picture of it is taken from the screen.
-    bool Drawn() { return !m_openedAt || (m_frames >= 4 && GetTickCount64() - m_openedAt >= 120); }
+    // picture of it is taken from the screen. That is a frame or two behind, so
+    // the tab stays where it is on its way out until the screen has caught up.
+    bool Drawn() { return m_frames - m_outAt >= 3 && (!m_openedAt || (m_frames >= 4 && GetTickCount64() - m_openedAt >= 120)); }
 
     // Every tab covers a third of what is left each sixtieth of a second, which
     // eases out by itself. The held one is wherever the mouse is.
@@ -609,6 +615,7 @@ private:
             else still = false;
             s.item.Translation({(float)s.now, 0, 0});
         }
+        CutUnderHeld();
         m_frames++;
         // A Hover that came late, for a tab that is long gone, leaves no gap.
         if (!m_hosting || GetAsyncKeyState(GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON) & 0x8000) m_letGoAt = 0;
@@ -659,11 +666,32 @@ private:
         TryMoveTab(m_page, from, to);
         Note(L"moved %d to %d", from, to);
     }
+    // What the held tab covers of a neighbour is cut, or a bit of its name shows
+    // at the edge, and in the picture of a tab that is pulled out.
+    void CutUnderHeld() {
+        if (m_held < 0 || m_held >= (int)m_slots.size() || !m_dragging) return;
+        const auto& held = m_slots[m_held];
+        const double l = held.left + held.now, r = l + held.width;
+        for (int i = 0; i < (int)m_slots.size(); i++) {
+            if (i == m_held) continue;
+            auto& s = m_slots[i];
+            const double a = s.left + s.now, b = a + s.width;
+            if (m_torn || r <= a || l >= b) {
+                if (s.item.Clip()) s.item.Clip(nullptr);
+                continue;
+            }
+            const double from = l <= a ? r - a : 0, to = l <= a ? s.width : l - a;
+            MUX::Media::RectangleGeometry seen;
+            seen.Rect({(float)from, -50, (float)std::max(0.0, to - from), 200});
+            s.item.Clip(seen);
+        }
+    }
     void Settle() {
         if (m_tick) MUX::Media::CompositionTarget::Rendering(std::exchange(m_tick, {}));
         for (auto& s : m_slots) {
             s.item.Translation({0, 0, 0});
             s.item.Opacity(1);
+            s.item.Clip(nullptr);
             MUXC::Canvas::SetZIndex(s.item, 0);
         }
         if (auto view = m_view.get()) view.ClearValue(MUX::FrameworkElement::WidthProperty());
@@ -925,7 +953,7 @@ private:
     winrt::Windows::Foundation::Point m_from{};
     winrt::Windows::Foundation::Point m_seen{};
     ULONGLONG m_openedAt = 0;  // When the held tab became the open one; 0 if it was.
-    int m_frames = 0;
+    int m_frames = 0, m_outAt = 0;
     ULONGLONG m_letGoAt = 0;
     bool m_wantsOut = false;
     std::vector<Slot> m_slots;
