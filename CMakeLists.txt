@@ -25,6 +25,13 @@ add_executable(preview WIN32 scripts/preview.cpp)
 target_include_directories(preview PRIVATE .)
 target_link_libraries(preview PRIVATE FiletExplorerView shell32 ole32)
 
+# The preview with made-up drives and files, for pictures that others will see.
+get_target_property(view_sources FiletExplorerView SOURCES)
+add_executable(preview_demo WIN32 EXCLUDE_FROM_ALL scripts/preview.cpp scripts/demo.cpp ${view_sources})
+target_include_directories(preview_demo PRIVATE .)
+target_compile_definitions(preview_demo PRIVATE FEX_BUILD FEX_DEMO FEX_TEST)
+target_link_libraries(preview_demo PRIVATE core d2d1 dwrite windowscodecs gdi32 shell32 shlwapi ole32 oleaut32 runtimeobject comctl32 uiautomationcore mpr)
+
 add_executable(ask scripts/ask.cpp)
 target_include_directories(ask PRIVATE .)
 
@@ -43,6 +50,7 @@ target_include_directories(protocol_tests PRIVATE .)
 add_test(NAME protocol COMMAND protocol_tests)
 add_executable(find scripts/find.cpp explorer/view/data.cpp explorer/view/sources.cpp explorer/view/crawl.cpp explorer/view/settings.cpp)
 target_include_directories(find PRIVATE .)
+target_compile_definitions(find PRIVATE FEX_TEST)
 target_link_libraries(find PRIVATE core shell32 shlwapi ole32 oleaut32 user32 gdi32 runtimeobject mpr)
 add_executable(menutime scripts/menutime.cpp)
 target_link_libraries(menutime PRIVATE shell32 ole32 user32 runtimeobject)

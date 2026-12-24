@@ -1165,7 +1165,7 @@ private:
             bool away = std::any_of(f->groups.begin(), f->groups.end(), [](auto& g) { return g.bad; });
             line = grouped(f->total) + (inBin() ? (f->total == 1 ? L" item" : L" items") : m_own ? L" files" : f->total == 1 ? L" result" : L" results");
             if (f->helped) line += !f->answered ? L" \u00B7 from Windows Search, the index isn't running" : L" \u00B7 index still filling, Windows Search is helping";
-            else if (f->busy) line += L" \u00B7 still searching phones";
+            else if (f->busy) line += f->query.rfind(L"bin:", 0) == 0 ? L" \u00B7 reading the rest" : L" \u00B7 still searching phones";
             else if (away) line += L" \u00B7 a phone is away, its results aren't checked";
             else if (f->checked && !inBin()) line += L" \u00B7 all checked";
             if (m_own && !inBin() && settings::showsPhones(m_query)) {

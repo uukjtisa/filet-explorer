@@ -100,12 +100,20 @@ public:
     void only(const std::wstring& what);
     void search(const Ask& ask);
 
+#ifdef FEX_DEMO  // Pictures for the public show made-up files: scripts/demo.cpp.
+    Places places() const;
+    std::shared_ptr<const std::vector<Row>> soon() const { return nullptr; }
+    std::shared_ptr<const Home> home() const;
+    std::shared_ptr<const Found> found() const;
+    Status status() const;
+#else
     Places places() const { return read(m_places); }
     // The newest photos and videos, whose pictures are made before they are asked for.
     std::shared_ptr<const std::vector<Row>> soon() const { return read(m_soon); }
     std::shared_ptr<const Home> home() const { return read(m_home); }
     std::shared_ptr<const Found> found() const { return read(m_found); }
     Status status() const { std::lock_guard g(m_lock); return m_status; }
+#endif
 
 private:
     struct Shared;

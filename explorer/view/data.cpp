@@ -1,5 +1,6 @@
 #include "explorer/view/data.h"
 
+#include <atomic>
 #include <map>
 #include <set>
 #include <functional>
@@ -37,6 +38,197 @@ Row rowOf(std::wstring path, bool dir, uint64_t size, uint32_t when) {
     r.kind = (int)core::kindOf(narrow(r.name), dir);
     r.path = std::move(path);
     return r;
+}
+
+namespace {
+std::wstring userSid() {
+    HANDLE token = nullptr;
+    BYTE room[256];
+    DWORD n = 0;
+    PWSTR text = nullptr;
+    std::wstring out;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return out;
+    if (GetTokenInformation(token, TokenUser, room, sizeof room, &n) && ConvertSidToStringSidW(((TOKEN_USER*)room)->User.Sid, &text)) out = text;
+    LocalFree(text);
+    CloseHandle(token);
+    return out;
+}
+std::vector<std::wstring> bins() {
+    std::vector<std::wstring> out;
+#ifdef FEX_TEST  // A made-up bin.
+    wchar_t made[MAX_PATH];
+    if (GetEnvironmentVariableW(L"FEX_BIN", made, MAX_PATH)) return {made};
+#endif
+    static const std::wstring sid = userSid();
+    for (wchar_t c = L'A'; c <= L'Z'; c++) {
+        const wchar_t root[] = {c, L':', L'\\', 0};
+        if (UINT t = GetDriveTypeW(root); t == DRIVE_FIXED || t == DRIVE_REMOVABLE) out.push_back(std::wstring(root) + L"$Recycle.Bin\\" + sid);
+    }
+    return out;
+}
+uint64_t changedAt(const std::vector<std::wstring>& folders) {
+    uint64_t sum = 0;
+    for (auto& f : folders) {
+        WIN32_FILE_ATTRIBUTE_DATA a{};
+        GetFileAttributesExW(f.c_str(), GetFileExInfoStandard, &a);
+        sum = sum * 31 + ((uint64_t(a.ftLastWriteTime.dwHighDateTime) << 32) | a.ftLastWriteTime.dwLowDateTime);
+    }
+    return sum;
+}
+// Beside each deleted file, $R and some letters, lies one named $I that says
+// what it was called, how big it was and when it was deleted. False when it can't
+// be read.
+bool readInfo(const std::wstring& info, std::wstring& was, uint64_t& size, uint32_t& when) {
+    HANDLE i = CreateFileW(info.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (i == INVALID_HANDLE_VALUE) return false;
+    char near_[2048];
+    std::vector<char> far_;
+    char* b = near_;
+    DWORD n = 0, more = 0;
+    ReadFile(i, near_, sizeof near_, &n, nullptr);
+    if (n == sizeof near_) {  // A very long path.
+        far_.assign(near_, near_ + n);
+        far_.resize(28 + 65536);
+        ReadFile(i, far_.data() + n, (DWORD)far_.size() - n, &more, nullptr);
+        b = far_.data(), n += more;
+    }
+    CloseHandle(i);
+    if (n < 28) return false;
+    uint64_t version = 0, at = 0;
+    memcpy(&version, b, 8), memcpy(&size, b + 8, 8), memcpy(&at, b + 16, 8);
+    const size_t from = version == 2 ? 28 : 24;
+    was.assign((n - from) / 2, 0);
+    memcpy(was.data(), b + from, was.size() * 2);
+    was.resize(wcslen(was.c_str()));
+    when = (uint32_t)(at / 10000000ull - 11644473600ull);
+    return !was.empty();
+}
+
+// What is in the bin, for every page of this process. What a file was called
+// never changes, so each is read once.
+struct Bin {
+    std::mutex lock;
+    std::unordered_map<std::wstring, std::pair<uint64_t, Row>> known;  // By the $I file, and when that was written.
+    std::shared_ptr<const std::vector<Row>> rows;                      // The last full list.
+    uint64_t stamp = 0;                                                // changedAt() then.
+};
+Bin& theBin() {
+    static Bin* bin = new Bin;  // Explorer may end while a thread still reads.
+    return *bin;
+}
+// `first` gets the newest ones when reading them all takes longer.
+std::shared_ptr<const std::vector<Row>> inBins(const std::vector<std::wstring>& folders, const std::function<void(const std::vector<Row>&)>& first = {}) {
+    Bin& bin = theBin();
+    std::lock_guard g(bin.lock);
+    const uint64_t stamp = changedAt(folders);
+    if (bin.rows && stamp == bin.stamp) return bin.rows;
+    struct Entry {
+        std::wstring info, path;
+        uint64_t written;
+        bool dir, fine;
+        Row row;
+    };
+    std::vector<Entry> all;
+    for (auto& folder : folders) {
+        // One pass over the folder tells which $I still has its $R. Windows leaves
+        // many behind that have none.
+        std::unordered_map<std::wstring, bool> kept;
+        const size_t before = all.size();
+        WIN32_FIND_DATAW f;
+        HANDLE h = FindFirstFileExW((folder + L"\\$*").c_str(), FindExInfoBasic, &f, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        do {
+            const std::wstring tail = f.cFileName[0] && f.cFileName[1] ? f.cFileName + 2 : L"";
+            if (tail.empty()) continue;
+            if (towupper(f.cFileName[1]) == L'R') kept[tail] = (f.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            if (towupper(f.cFileName[1]) == L'I')
+                all.push_back({folder + L"\\" + f.cFileName, tail, (uint64_t(f.ftLastWriteTime.dwHighDateTime) << 32) | f.ftLastWriteTime.dwLowDateTime, false, false, {}});
+        } while (FindNextFileW(h, &f));
+        FindClose(h);
+        for (size_t i = before; i < all.size(); i++) {
+            auto it = kept.find(all[i].path);
+            all[i].fine = it != kept.end();
+            if (all[i].fine) all[i].dir = it->second, all[i].path = folder + L"\\$R" + all[i].path;
+        }
+        std::erase_if(all, [](const Entry& e) { return !e.fine; });
+    }
+    std::sort(all.begin(), all.end(), [](const Entry& a, const Entry& b) { return a.written > b.written; });
+    std::vector<Entry*> unread;
+    for (auto& e : all) {
+        auto it = bin.known.find(e.info);
+        if (it != bin.known.end() && it->second.first == e.written) e.row = it->second.second;
+        else e.fine = false, unread.push_back(&e);
+    }
+    auto read = [&](size_t from, size_t to) {
+        std::atomic<size_t> next = from;
+        auto work = [&] {
+            for (size_t i; (i = next++) < to;) {
+                Entry& e = *unread[i];
+                std::wstring was;
+                uint64_t size = 0;
+                uint32_t when = 0;
+                if (!readInfo(e.info, was, size, when)) continue;
+                e.row = rowOf(std::move(was), e.dir, size, when);
+                e.row.path = e.path;
+                e.fine = true;
+            }
+        };
+        std::vector<std::thread> others;
+        for (size_t i = 1; i < std::min<size_t>(6, (to - from) / 24 + 1); i++) others.emplace_back(work);
+        work();
+        for (auto& t : others) t.join();
+    };
+    auto list = [&] {
+        std::vector<Row> out;
+        out.reserve(all.size());
+        for (auto& e : all)
+            if (e.fine) out.push_back(e.row);
+        return out;
+    };
+    constexpr size_t Soon = 200;
+    const size_t begin = first && unread.size() > 2 * Soon ? Soon : 0;
+    if (begin) read(0, begin), first(list());
+    read(begin, unread.size());
+    bin.known.clear();
+    for (auto& e : all)
+        if (e.fine) bin.known[e.info] = {e.written, e.row};
+    bin.rows = std::make_shared<const std::vector<Row>>(list());
+    bin.stamp = stamp;
+    return bin.rows;
+}
+// The last list, when there is one, without waiting for anything.
+std::shared_ptr<const std::vector<Row>> lastBin() {
+    Bin& bin = theBin();
+    std::unique_lock g(bin.lock, std::try_to_lock);
+    return g ? bin.rows : nullptr;
+}
+std::wstring lower(std::wstring s) {
+    CharLowerBuffW(s.data(), (DWORD)s.size());
+    return s;
+}
+}  // namespace
+
+// The part of the bin that was asked for, in its order.
+static Found fromBin(const Ask& ask, const std::vector<Row>& all) {
+    const std::wstring text = lower(ask.query.substr(4));
+    Found f;
+    f.query = ask.query;
+    f.key = ask.key;
+    f.answered = f.checked = true;
+    for (auto& r : all) {
+        if (ask.drives && !(ask.drives >> (towupper(r.path[0]) - L'A') & 1)) continue;
+        const int kind = r.dir ? 8 : r.kind >= 1 && r.kind <= 5 ? r.kind : 9;
+        if (ask.kind && ask.kind != kind) continue;
+        if (!text.empty() && lower(r.folder + L"\\" + r.name).find(text) == std::wstring::npos) continue;
+        f.rows.push_back(r);
+        f.bytes += r.size;
+    }
+    std::stable_sort(f.rows.begin(), f.rows.end(), [&](const Row& a, const Row& b) {
+        if (ask.order == protocol::Order::Name) return StrCmpLogicalW(a.name.c_str(), b.name.c_str()) < 0;
+        return ask.order == protocol::Order::Largest ? a.size > b.size : a.when > b.when;
+    });
+    f.total = (uint32_t)f.rows.size();
+    return f;
 }
 
 namespace {
@@ -460,8 +652,10 @@ void Data::loadHome() {
     h->opened = m_opened;
     // Opened from the Recycle Bin: those have no name to go by here.
     for (auto* list : {&h->opened, &h->fresh}) std::erase_if(*list, [](const Row& r) { return StrStrIW(r.path.c_str(), L"\\$Recycle.Bin\\") != nullptr; });
-    SHQUERYRBINFO bin{sizeof bin};
-    if (SUCCEEDED(SHQueryRecycleBinW(nullptr, &bin))) h->binned = bin.i64NumItems, h->binSize = bin.i64Size;
+    // Also so that the bin's page is there at once.
+    const auto bin = inBins(bins());
+    h->binned = bin->size();
+    for (auto& row : *bin) h->binSize += row.size;
     const std::shared_ptr<const Home> kept = h;
     {
         std::lock_guard g(m_lock);
@@ -533,7 +727,12 @@ void Data::again() {
 }
 
 void Data::search(const Ask& ask) {
+    // The bin was read before, as a rule: shown now, and looked at again after.
+    std::shared_ptr<Found> now;
+    if (ask.query.rfind(L"bin:", 0) == 0)
+        if (auto bin = lastBin()) now = std::make_shared<Found>(fromBin(ask, *bin));
     std::lock_guard g(m_lock);
+    if (now) leaveOut(*now), m_found = now;
     m_ask = ask;
     m_asked = true;
     m_wake.notify_all();
@@ -550,103 +749,17 @@ void Data::publish(const Found& f) {
     m_changed();
 }
 
-namespace {
-std::wstring userSid() {
-    HANDLE token = nullptr;
-    BYTE room[256];
-    DWORD n = 0;
-    PWSTR text = nullptr;
-    std::wstring out;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return out;
-    if (GetTokenInformation(token, TokenUser, room, sizeof room, &n) && ConvertSidToStringSidW(((TOKEN_USER*)room)->User.Sid, &text)) out = text;
-    LocalFree(text);
-    CloseHandle(token);
-    return out;
-}
-std::vector<std::wstring> bins() {
-    std::vector<std::wstring> out;
-    static const std::wstring sid = userSid();
-    for (wchar_t c = L'A'; c <= L'Z'; c++) {
-        const wchar_t root[] = {c, L':', L'\\', 0};
-        if (UINT t = GetDriveTypeW(root); t == DRIVE_FIXED || t == DRIVE_REMOVABLE) out.push_back(std::wstring(root) + L"$Recycle.Bin\\" + sid);
-    }
-    return out;
-}
-uint64_t changedAt(const std::vector<std::wstring>& folders) {
-    uint64_t sum = 0;
-    for (auto& f : folders) {
-        WIN32_FILE_ATTRIBUTE_DATA a{};
-        GetFileAttributesExW(f.c_str(), GetFileExInfoStandard, &a);
-        sum = sum * 31 + ((uint64_t(a.ftLastWriteTime.dwHighDateTime) << 32) | a.ftLastWriteTime.dwLowDateTime);
-    }
-    return sum;
-}
-// Beside each deleted file, $R and some letters, lies one named $I that says
-// what it was called, how big it was and when it was deleted.
-std::vector<Row> inBins(const std::vector<std::wstring>& folders) {
-    std::vector<Row> out;
-    for (auto& folder : folders) {
-        WIN32_FIND_DATAW f;
-        HANDLE h = FindFirstFileExW((folder + L"\\$I*").c_str(), FindExInfoBasic, &f, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
-        if (h == INVALID_HANDLE_VALUE) continue;
-        do {
-            HANDLE i = CreateFileW((folder + L"\\" + f.cFileName).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
-            if (i == INVALID_HANDLE_VALUE) continue;
-            std::vector<char> b(28 + 65536);
-            DWORD n = 0;
-            ReadFile(i, b.data(), (DWORD)b.size(), &n, nullptr);
-            CloseHandle(i);
-            uint64_t version = 0, size = 0, when = 0;
-            if (n < 28) continue;
-            memcpy(&version, &b[0], 8), memcpy(&size, &b[8], 8), memcpy(&when, &b[16], 8);
-            const size_t from = version == 2 ? 28 : 24;
-            std::wstring was((n - from) / 2, 0);
-            memcpy(was.data(), &b[from], was.size() * 2);
-            was.resize(wcslen(was.c_str()));
-            std::wstring path = folder + L"\\$R" + (f.cFileName + 2);
-            const DWORD a = GetFileAttributesW(path.c_str());
-            if (was.empty() || a == INVALID_FILE_ATTRIBUTES) continue;
-            Row r = rowOf(std::move(was), (a & FILE_ATTRIBUTE_DIRECTORY) != 0, size, (uint32_t)(when / 10000000ull - 11644473600ull));
-            r.path = std::move(path);
-            out.push_back(std::move(r));
-        } while (FindNextFileW(h, &f));
-        FindClose(h);
-    }
-    return out;
-}
-std::wstring lower(std::wstring s) {
-    CharLowerBuffW(s.data(), (DWORD)s.size());
-    return s;
-}
-}  // namespace
-
 // Stays with the bin until something else is asked for, and sees it change.
 void Data::binned(const Ask& ask) {
     const auto folders = bins();
-    const std::wstring text = lower(ask.query.substr(4));
-    for (uint64_t had = 0; !stale();) {
-        const uint64_t now = changedAt(folders);
-        if (now != had) {
-            had = now;
-            Found f;
-            f.query = ask.query;
-            f.key = ask.key;
-            f.answered = f.checked = true;
-            f.rows = inBins(folders);
-            std::erase_if(f.rows, [&](const Row& r) {
-                if (ask.drives && !(ask.drives >> (towupper(r.path[0]) - L'A') & 1)) return true;
-                const int kind = r.dir ? 8 : r.kind >= 1 && r.kind <= 5 ? r.kind : 9;
-                if (ask.kind && ask.kind != kind) return true;
-                return !text.empty() && lower(r.folder + L"\\" + r.name).find(text) == std::wstring::npos;
-            });
-            std::stable_sort(f.rows.begin(), f.rows.end(), [&](const Row& a, const Row& b) {
-                if (ask.order == protocol::Order::Name) return StrCmpLogicalW(a.name.c_str(), b.name.c_str()) < 0;
-                return ask.order == protocol::Order::Largest ? a.size > b.size : a.when > b.when;
-            });
-            f.total = (uint32_t)f.rows.size();
-            for (auto& r : f.rows) f.bytes += r.size;
+    for (std::shared_ptr<const std::vector<Row>> had; !stale();) {
+        auto now = inBins(folders, [&](const std::vector<Row>& some) {
+            if (had) return;  // A longer list is shown already.
+            Found f = fromBin(ask, some);
+            f.busy = true;
             publish(f);
-        }
+        });
+        if (now != had) had = now, publish(fromBin(ask, *now));
         std::unique_lock g(m_lock);
         m_wake.wait_for(g, std::chrono::milliseconds(1500), [&] { return m_stop || m_asked; });
     }

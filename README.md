@@ -6,6 +6,8 @@ that move like a browser's. By the maker of [Filet](https://github.com/uukjtisa/
 
 **Early development.** It has run on one PC so far.
 
+![The home page: drives, network locations, categories, new files and recently opened files](docs/media/home.png)
+
 ## What it does
 
 **Home**
@@ -17,6 +19,8 @@ that move like a browser's. By the maker of [Filet](https://github.com/uukjtisa/
 **Search and categories**
 - Explorer's search box answers from an index of every drive.
 - Photos, Videos, Audio, Documents, Archives and Apps each have a page, with real previews.
+
+![The Photos page](docs/media/photos.png)
 
 **Recycle Bin**
 - Previews, filters, search and a quick look with Space. Files open without being restored.
@@ -36,8 +40,17 @@ Every switch is in the panel behind the gear on Home, and in Windhawk's settings
 
 ## Installing it
 
-You need Windows 11, [Windhawk](https://windhawk.net), Visual Studio 2022 or newer with C++, and Git Bash.
-There is no ready-made installer yet.
+1. Install [Windhawk](https://windhawk.net), which is free. You need 64-bit Windows 11, 22H2 or newer.
+2. Run the installer from [Releases](https://github.com/uukjtisa/filet-explorer/releases) and pick the parts you want.
+
+Windows may warn that the publisher is unknown, since the installer isn't signed. To update, run a newer one over it.
+To take it off, use Installed apps in Windows' settings. That also deletes the index and your Home layout.
+
+The two tab mods are in review for Windhawk's own list. The installer puts them in under the same names.
+
+## Building it
+
+You need Visual Studio 2022 or newer with C++, Windhawk and Git Bash. The installer also needs [Inno Setup](https://jrsoftware.org/isinfo.php).
 
 ```
 cmake -B build -A x64
@@ -45,9 +58,11 @@ cmake -B build32 -A Win32
 cmake --build build --config Release --parallel
 cmake --build build32 --config Release --parallel
 sh scripts/build-mod.sh
+sh scripts/build-market.sh
+iscc installer/filet-explorer.iss
 ```
 
-Then, in PowerShell 7 as administrator:
+To put it in without the installer, in PowerShell 7 as administrator:
 
 ```
 scripts\install.ps1                  # Home, search and the index service
@@ -58,6 +73,7 @@ scripts\install-tabs.ps1 -Terminal   # tabs in Windows Terminal; close Terminal 
 Signed in with an account that isn't an administrator? Give `install.ps1` that account's SID with `-UserSid`.
 
 `scripts\remove.ps1` takes Filet-Explorer off again, and `scripts\install-tabs.ps1 -Remove` a tab mod.
+Pictures for this page come from `preview_demo`, which shows made-up files.
 
 ## What the service can see
 
@@ -74,6 +90,7 @@ sends nothing anywhere. Programs running as you can ask it for any file name on 
 | `explorer/` | the page, and the Windhawk mods |
 | `publish/` | the two tab mods as Windhawk's market takes them, one file each |
 | `protocol/` | how the page and the service talk |
+| `installer/` | the installer |
 | `tests/` | run `build\Release\*_tests.exe` |
 
 ## Licence
