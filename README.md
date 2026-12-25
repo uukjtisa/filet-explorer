@@ -29,8 +29,8 @@ that move like a browser's. By the maker of [Filet](https://github.com/uukjtisa/
 - Shift starts from the last file you clicked and keeps what was already selected, in folders and on the desktop.
 
 **Tabs**, as mods of their own
-- *Browser-Like Explorer Tabs*: drag to reorder, pull a tab out into its own window, drop it into another.
-- *Browser-Like Terminal Tabs*: the same for Windows Terminal, with what runs in the tab kept running.
+- [Browser-Like Explorer Tabs](https://windhawk.net/mods/explorer-browser-tabs): drag to reorder, pull a tab out into its own window, drop it into another.
+- [Browser-Like Terminal Tabs](https://windhawk.net/mods/terminal-browser-tabs): the same for Windows Terminal, with what runs in the tab kept running.
 
 ![An Explorer tab is moved along the strip, pulled out into a window, and dropped back in](docs/media/explorer-tabs.gif)
 
@@ -46,7 +46,9 @@ Every switch is in the panel behind the gear on Home, and in Windhawk's settings
 Windows may warn that the publisher is unknown, since the installer isn't signed. To update, run a newer one over it.
 To take it off, use Installed apps in Windows' settings. That also deletes the index and your Home layout.
 
-The two tab mods are in review for Windhawk's own list. The installer puts them in under the same names.
+Only want the tabs? Get [Explorer tabs](https://windhawk.net/mods/explorer-browser-tabs) and
+[Terminal tabs](https://windhawk.net/mods/terminal-browser-tabs) right in Windhawk. The installer puts in the same two mods, so
+Windhawk can update them.
 
 ## Building it
 
